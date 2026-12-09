@@ -56,8 +56,8 @@ PACK="${1:-quiet-dark}"
 # keeps the shader path exercised.
 PROFILE="${2:-off}"
 
-# LINUX RENDERS HEADLESS: gl_kit has no X11
-# window yet, so the demo draws into an EGL surfaceless FBO on llvmpipe -- software,
+# LINUX RENDERS HEADLESS (GL_KIT_HEADLESS=1, set below), not into an X11 window,
+# so the demo draws into an EGL surfaceless FBO on llvmpipe -- software,
 # and byte-identical run to run and across machines -- with the REPO's fonts, because
 # the default search list finds different faces on different hosts. Its shots are a
 # SEPARATE set with a separate baseline: another driver differs in the low bits.

@@ -126,6 +126,12 @@ typedef long long GLsizeiptr;
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #define GL_DEPTH_ATTACHMENT 0x8D00
 #define GL_DEPTH_COMPONENT24 0x81A6
+/* The X11 window draws into its own framebuffer and blits it to the window at swap:
+ * Mesa resizes a window surface only at the next swap, an FBO the moment it is asked. */
+#define GL_READ_FRAMEBUFFER 0x8CA8
+#define GL_DRAW_FRAMEBUFFER 0x8CA9
+#define GL_DEPTH24_STENCIL8 0x88F0
+#define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
 
 /* ---- strings and errors ---- */
@@ -225,6 +231,7 @@ typedef void (APIENTRYP PFNGLBINDRENDERBUFFERPROC)(GLenum target, GLuint renderb
 typedef void (APIENTRYP PFNGLRENDERBUFFERSTORAGEPROC)(GLenum target, GLenum internalformat, GLsizei width, GLsizei height);
 typedef void (APIENTRYP PFNGLFRAMEBUFFERRENDERBUFFERPROC)(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer);
 typedef void (APIENTRYP PFNGLDELETERENDERBUFFERSPROC)(GLsizei n, const GLuint* renderbuffers);
+typedef void (APIENTRYP PFNGLBLITFRAMEBUFFERPROC)(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter);
 
 /* ================= the pointers ================= */
 GLAPI PFNGLCLEARPROC glad_glClear;
@@ -298,6 +305,7 @@ GLAPI PFNGLBINDRENDERBUFFERPROC glad_glBindRenderbuffer;
 GLAPI PFNGLRENDERBUFFERSTORAGEPROC glad_glRenderbufferStorage;
 GLAPI PFNGLFRAMEBUFFERRENDERBUFFERPROC glad_glFramebufferRenderbuffer;
 GLAPI PFNGLDELETERENDERBUFFERSPROC glad_glDeleteRenderbuffers;
+GLAPI PFNGLBLITFRAMEBUFFERPROC glad_glBlitFramebuffer;
 
 /* ================= the names they are used under ================= */
 #define glClear glad_glClear
@@ -371,5 +379,6 @@ GLAPI PFNGLDELETERENDERBUFFERSPROC glad_glDeleteRenderbuffers;
 #define glRenderbufferStorage glad_glRenderbufferStorage
 #define glFramebufferRenderbuffer glad_glFramebufferRenderbuffer
 #define glDeleteRenderbuffers glad_glDeleteRenderbuffers
+#define glBlitFramebuffer glad_glBlitFramebuffer
 
 #endif /* PHORM_GL_CORE_H */

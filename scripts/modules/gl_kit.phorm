@@ -435,11 +435,17 @@ struct PixelFormatDescriptor {
     // every Windows this kit targets. Used when the call above is unavailable.
     extern function SetProcessDPIAware() -> int;
     extern function GetDpiForWindow(Hwnd hWnd) -> u32;
+    // With no window and MONITOR_DEFAULTTOPRIMARY, the primary monitor: where a new
+    // window opens, so `display_scale` asks it. The HMONITOR is opaque, pointer-width.
+    extern function MonitorFromWindow(Hwnd hWnd, u32 flags) -> u8*;
     extern function GetClientRect(Hwnd hWnd, Win32Rect* r) -> int;
     // Inflates a desired CLIENT rect into the window rect that contains it.
     // Without this, a caller asking for 640x400 gets a 640x400 window with a
-    // ~624x361 client area, and every pixel coordinate is off by the frame.
-    extern function AdjustWindowRect(Win32Rect* r, u32 style, int menu) -> int;
+    // ~624x361 client area, and every pixel coordinate is off by the frame. The
+    // ExForDpi form (Windows 10 1607+) measures the frame at the window's own dpi;
+    // see _glk_frame.
+    extern function AdjustWindowRectExForDpi(Win32Rect* r, u32 style, int menu, u32 exStyle,
+                                             u32 dpi) -> int;
     // Restyling a live window takes both calls: the first changes the bits, and
     // only SWP_FRAMECHANGED makes the frame recompute against them.
     // THE VALUE IS DECLARED AS AN INTEGER AND THE GETTER RETURNS A POINTER, which
@@ -493,6 +499,9 @@ struct PixelFormatDescriptor {
     // `open` makes it before anything else touches the context.
     extern function wglShareLists(Hglrc hglrc, Hglrc toShare) -> int;
     extern function wglGetProcAddress(char* name) -> u8*;
+    // What is current, so `poll` can hand it back after rebinding a resized window.
+    extern function wglGetCurrentContext() -> Hglrc;
+    extern function wglGetCurrentDC() -> Hdc;
 }
 
 #from "kernel32" {
@@ -540,6 +549,14 @@ struct PixelFormatDescriptor {
                                           u32 size) -> i32;
 }
 
+// A monitor's CURRENT DPI (Windows 8.1+), for `display_scale`. Not GetDpiForSystem:
+// the system DPI is fixed at sign-in, so after the user changes the scale it answers
+// the old one until they sign out again. `kind` 0 is MDT_EFFECTIVE_DPI, the scale
+// setting; x and y are equal on Windows.
+#from "shcore" {
+    extern function GetDpiForMonitor(u8* monitor, u32 kind, u32* dpiX, u32* dpiY) -> i32;
+}
+
 const u32 _CF_UNICODETEXT = 13;
 const u32 _GMEM_MOVEABLE  = 0x0002;
 
@@ -560,6 +577,8 @@ const u32 _SWP_NOSIZE          = 0x0001;
 const u32 _SWP_NOMOVE          = 0x0002;
 const u32 _SWP_NOZORDER        = 0x0004;
 const u32 _SWP_FRAMECHANGED    = 0x0020;
+const u32 _SWP_NOACTIVATE      = 0x0010;
+const u32 _MONITOR_DEFAULTTOPRIMARY = 0x0001;
 const u32 _PFD_DRAW_TO_WINDOW  = 0x00000004;
 const u32 _PFD_SUPPORT_OPENGL  = 0x00000020;
 const u32 _PFD_DOUBLEBUFFER    = 0x00000001;
@@ -868,6 +887,26 @@ function _glk_declare_dpi() -> void {
     SetProcessDPIAware();
 }
 
+// The primary monitor's CURRENT dpi, where `open` places a window (120,120 is on it):
+// what `display_scale` reports and what a new window's frame is sized for. 96 when
+// Windows cannot say.
+function _glk_primary_dpi() -> u32 {
+    _glk_declare_dpi();
+    u8* mon = MonitorFromWindow(Hwnd(), _MONITOR_DEFAULTTOPRIMARY);
+    u32 dx = 0;
+    u32 dy = 0;
+    if (mon ==@ null || GetDpiForMonitor(mon, 0, &dx, &dy) != 0 || dx == 0) { return 96; }
+    return dx;
+}
+
+// Grow a CLIENT rect into the window rect around it, with the frame AT `dpi`. Not
+// AdjustWindowRect: that one measures the caption and borders at 96 dpi, and a
+// per-monitor-aware window's frame is scaled with its monitor, so at 125% a 400x300
+// request came back as a 398x292 client area (found in the Windows VM, 2026-12-08).
+function _glk_frame(Win32Rect* r, u32 style, u32 dpi) -> void {
+    AdjustWindowRectExForDpi(r, style, 0, 0, dpi == 0 ? 96 : dpi);
+}
+
 // --- where the pointer is, across windows ------------------------------------
 //
 // A DRAG THAT LEAVES ITS WINDOW is the one gesture that cannot be answered from
@@ -985,6 +1024,7 @@ const u32 _WM_MOUSEWHEEL    = 0x020A;
 // two-finger sideways slide on a precision touchpad -- which is how anyone on a
 // laptop expects to scroll sideways.
 const u32 _WM_MOUSEHWHEEL   = 0x020E;
+const u32 _WM_DPICHANGED    = 0x02E0;
 
 // --- the app's message handlers -------------------------------------------------
 
@@ -1007,6 +1047,7 @@ const u32 _WM_MOUSEHWHEEL   = 0x020E;
 export function handler_reserved(u32 msg) -> bool {
     if (msg == _WM_NCCREATE || msg == _WM_CLOSE || msg == _WM_DESTROY) { return true; }
     if (msg == _WM_SIZE || msg == _WM_GETMINMAXINFO || msg == _WM_KILLFOCUS) { return true; }
+    if (msg == _WM_DPICHANGED) { return true; }
     if (msg == _WM_KEYDOWN || msg == _WM_KEYUP || msg == _WM_CHAR) { return true; }
     if (msg == _WM_MOUSEMOVE || msg == _WM_MOUSEWHEEL || msg == _WM_MOUSEHWHEEL) { return true; }
     if (msg == _WM_LBUTTONDOWN || msg == _WM_LBUTTONUP) { return true; }
@@ -1120,6 +1161,26 @@ function _glk_wndproc(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> i64 {
         return 0;
     }
 
+    // THE WINDOW MOVED TO A MONITOR OF ANOTHER SCALE (or the user changed the scale).
+    // Windows suggests the rect that keeps the window the same size to the eye; taking
+    // it is what the documentation asks of a per-monitor-aware window. The WM_SIZE it
+    // causes reports the resize, and `scale` (GetDpiForWindow) already answers the new
+    // value, so ui_gl re-rasterizes its font through `gl_resized`.
+    //
+    // NOT PROVEN BY THE TEST ON WINDOWS 11: with this SetWindowPos removed, build 26200
+    // applied the suggested rect itself right after (seen in the test VM, 2026-12-08),
+    // so ui_gl_scale_win passes either way. Kept for the systems that do not, which
+    // the documentation describes.
+    //
+    // ONLY A VISIBLE WINDOW HEARS THIS: a window still hidden (before its first swap)
+    // keeps the dpi it was created at.
+    if (msg == _WM_DPICHANGED) {
+        Win32Rect* r = lp;
+        SetWindowPos(hWnd, Hwnd(), r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     _SWP_NOZORDER | _SWP_NOACTIVATE);
+        return 0;
+    }
+
     // THE MINIMUM IS ENFORCED BY THE OS, not by clamping after the fact. The
     // alternative -- catching WM_SIZE and calling SetWindowPos back up -- fights
     // the drag and visibly snaps; this makes the edge simply stop moving.
@@ -1137,7 +1198,7 @@ function _glk_wndproc(Hwnd hWnd, u32 msg, u64 wp, u8* lp) -> i64 {
         frame.top = 0;
         frame.right = st.minW;
         frame.bottom = st.minH;
-        AdjustWindowRect(&frame, st.style, 0);
+        _glk_frame(&frame, st.style, GetDpiForWindow(hWnd));
         Win32MinMaxInfo* mmi = lp;
         mmi.ptMinTrackSize.x = frame.right - frame.left;
         mmi.ptMinTrackSize.y = frame.bottom - frame.top;
@@ -1343,7 +1404,7 @@ export function open(string title, int width, int height) -> GlResult<Window> {
     want.top = 0;
     want.right = width;
     want.bottom = height;
-    AdjustWindowRect(&want, w.input.style, 0);
+    _glk_frame(&want, w.input.style, _glk_primary_dpi());
 
     // THE LAST ARGUMENT IS THE WHOLE PER-WINDOW MECHANISM: Win32 hands it back on
     // WM_NCCREATE inside CREATESTRUCT, and the procedure parks it where every
@@ -1416,6 +1477,32 @@ export function open(string title, int width, int height) -> GlResult<Window> {
     return GlResult<Window>::ok(w);
 }
 
+// A resized window's context is unbound and bound again before its viewport is set.
+// Mesa's WGL (softpipe and llvmpipe, what a machine with no GPU driver or a VM gets)
+// keeps the window buffer at its old size until the next SwapBuffers or a fresh
+// MakeCurrent. Until then a draw outside the old size is clipped and a read there
+// returns black: in beast's Windows VM a window grown from 400x300 to 700x520 lost
+// every draw below row 300, and `gl_kit_uitest` failed 6 checks. Binding the same
+// context again is not enough, since opengl32 skips a MakeCurrent that changes nothing,
+// so it is unbound first. The X11 arm, on Mesa's EGL, renders into its own FBO
+// instead (`_glk_apply_resize`); here a rebind is enough, and only on a resize.
+//
+// IN THIS WINDOW'S CONTEXT, and the caller's handed back, as on X11: with two windows
+// the current one may be the other, whose viewport is not this window's to set.
+function _glk_rebind_resized(Window* w) -> void {
+    if (is_null(w.hglrc) || is_null(w.hdc)) { return; }
+    Hglrc prevCtx = wglGetCurrentContext();
+    Hdc prevDc = wglGetCurrentDC();
+    u32 prevFbo = _glk_windowFbo;
+    wglMakeCurrent(Hdc(), Hglrc());
+    wglMakeCurrent(w.hdc, w.hglrc);
+    glViewport(0, 0, w.width, w.height);
+    if (prevCtx.v != w.hglrc.v) {
+        wglMakeCurrent(prevDc, prevCtx);
+        _glk_windowFbo = prevFbo;
+    }
+}
+
 // Pump the message queue. Returns false once the window has been asked to close,
 // so a caller's loop reads `while (glk_poll(&w)) { ... }`.
 //
@@ -1439,7 +1526,7 @@ export function poll(Window* w) -> bool {
     if (w.input.sizeStale) {
         w.input.sizeStale = false;
         _glk_read_client_size(w);
-        glViewport(0, 0, w.width, w.height);
+        _glk_rebind_resized(w);
     }
     return !w.input.quit;
 }
@@ -1655,6 +1742,24 @@ export function take_focus(Window* w) -> bool {
 }
 
 export function handle(Window* w) -> Hwnd { return w.hwnd; }
+
+// The screen's scale, as on Linux (plan 3.5, Q5): how many pixels a UI pixel should
+// be, the DPI over 96. The process is per-monitor aware (_glk_declare_dpi), so Windows
+// does not stretch the window and the UI must size itself, as an X client under
+// force_zero_scaling does. 1.0 if Windows answers 0 (no DPI to read).
+//
+// BEFORE A WINDOW: the primary monitor's current DPI, where a window opens. Awareness
+// is declared first (in _glk_primary_dpi), since an unaware process is told 96
+// everywhere.
+export function display_scale() -> double { return double(_glk_primary_dpi()) / 96.0; }
+
+// THIS WINDOW'S monitor, which moves with it: WM_DPICHANGED resizes the window, and
+// ui_gl re-reads this through `gl_resized`.
+export function scale(Window* w) -> double {
+    if (is_null(w.hwnd)) { return 1.0; }
+    u32 dpi = GetDpiForWindow(w.hwnd);
+    return dpi == 0 ? 1.0 : double(dpi) / 96.0;
+}
 
 // Seconds since this was last called. Built on the timer intrinsics rather than
 // QueryPerformanceCounter: the runtime already has a monotonic clock, and one
@@ -2058,6 +2163,201 @@ function _vk_table_is_injective() -> bool {
 #assert(_vk_table_round_trips(),
         "gl_kit VK table: a row is zero-filled, unreachable behind an arithmetic range, or does not survive the round trip");
 
+// --- X11 keysyms -------------------------------------------------------------
+//
+// THE X11 ARM'S TABLE, beside the VK one and built the same way: one array of
+// (keysym, kit key) pairs walked both ways, ranges kept arithmetic, the invariants
+// asserted while the module compiles. Pure data, so it compiles on every platform
+// and the asserts run on every build.
+//
+// THE KEYSYM IS READ AT LEVEL 0 (the unshifted key), so it names the KEY rather than
+// the character: Shift+A is `a` and Shift+1 is `1`, exactly as a VK names the key.
+// Letters therefore arrive lowercase (0x61..0x7a), and the uppercase range is kept
+// as a one-way alias for a layout whose level 0 is uppercase.
+//
+// PUNCTUATION IS NAMED BY CHARACTER here, unlike VK_OEM_*: an X keysym IS the
+// character on the key's first level, so the US-layout caveat on the VK table does
+// not apply. On a German layout the key right of 0 sends `ssharp` at level 0, which
+// is not in the table and arrives as no key, but its character still reaches
+// `next_char`.
+const int _XK_BackSpace = 0xff08;   const int _XK_Tab = 0xff09;
+const int _XK_Return = 0xff0d;      const int _XK_Escape = 0xff1b;
+const int _XK_Home = 0xff50;        const int _XK_Left = 0xff51;
+const int _XK_Up = 0xff52;          const int _XK_Right = 0xff53;
+const int _XK_Down = 0xff54;        const int _XK_Page_Up = 0xff55;
+const int _XK_Page_Down = 0xff56;   const int _XK_End = 0xff57;
+const int _XK_Insert = 0xff63;      const int _XK_Delete = 0xffff;
+const int _XK_KP_Enter = 0xff8d;    const int _XK_KP_Multiply = 0xffaa;
+const int _XK_KP_Add = 0xffab;      const int _XK_KP_Subtract = 0xffad;
+const int _XK_KP_Decimal = 0xffae;  const int _XK_KP_Divide = 0xffaf;
+const int _XK_KP_0 = 0xffb0;        const int _XK_KP_Equal = 0xffbd;
+const int _XK_F1 = 0xffbe;
+const int _XK_Shift_L = 0xffe1;     const int _XK_Shift_R = 0xffe2;
+const int _XK_Control_L = 0xffe3;   const int _XK_Control_R = 0xffe4;
+const int _XK_Alt_L = 0xffe9;       const int _XK_Alt_R = 0xffea;
+const int _XK_Super_L = 0xffeb;     const int _XK_Super_R = 0xffec;
+// Right Alt on most non-US layouts: AltGr, which XKB reports as this rather than
+// Alt_R. A one-way alias, so the physical key still reads as KEY_RIGHT_ALT.
+const int _XK_ISO_Level3_Shift = 0xfe03;
+// The keypad's NAVIGATION keysyms, which its level 0 answers whatever NumLock says.
+// The kit reports the PHYSICAL key and ui_gl resolves NumLock itself (KP_5 vs the
+// arrow cluster), so these are one-way aliases for the keypad digits.
+const int _XK_KP_Home = 0xff95;     const int _XK_KP_Left = 0xff96;
+const int _XK_KP_Up = 0xff97;       const int _XK_KP_Right = 0xff98;
+const int _XK_KP_Down = 0xff99;     const int _XK_KP_Page_Up = 0xff9a;
+const int _XK_KP_Page_Down = 0xff9b; const int _XK_KP_End = 0xff9c;
+const int _XK_KP_Begin = 0xff9d;    const int _XK_KP_Insert = 0xff9e;
+const int _XK_KP_Delete = 0xff9f;
+
+// 41 pairs. Punctuation in ASCII order, so a hole reads as a hole.
+const int<82> _XK_KEY_PAIRS = [
+    0x20,              KEY_SPACE,
+    _XK_Return,        KEY_ENTER,
+    _XK_Tab,           KEY_TAB,
+    _XK_BackSpace,     KEY_BACKSPACE,
+    _XK_Escape,        KEY_ESCAPE,
+    _XK_Insert,        KEY_INSERT,
+    _XK_Delete,        KEY_DELETE,
+    _XK_Right,         KEY_RIGHT,
+    _XK_Left,          KEY_LEFT,
+    _XK_Down,          KEY_DOWN,
+    _XK_Up,            KEY_UP,
+    _XK_Page_Up,       KEY_PAGE_UP,
+    _XK_Page_Down,     KEY_PAGE_DOWN,
+    _XK_Home,          KEY_HOME,
+    _XK_End,           KEY_END,
+    _XK_KP_Decimal,    KEY_KP_DECIMAL,
+    _XK_KP_Divide,     KEY_KP_DIVIDE,
+    _XK_KP_Multiply,   KEY_KP_MULTIPLY,
+    _XK_KP_Subtract,   KEY_KP_SUBTRACT,
+    _XK_KP_Add,        KEY_KP_ADD,
+    // A true pair here, unlike on Windows: X11 tells the two Enters apart.
+    _XK_KP_Enter,      KEY_KP_ENTER,
+    _XK_KP_Equal,      KEY_KP_EQUAL,
+    0x27,              KEY_APOSTROPHE,
+    0x2c,              KEY_COMMA,
+    0x2d,              KEY_MINUS,
+    0x2e,              KEY_PERIOD,
+    0x2f,              KEY_SLASH,
+    0x3b,              KEY_SEMICOLON,
+    0x3d,              KEY_EQUAL,
+    0x5b,              KEY_LEFT_BRACKET,
+    0x5c,              KEY_BACKSLASH,
+    0x5d,              KEY_RIGHT_BRACKET,
+    0x60,              KEY_GRAVE,
+    _XK_Shift_L,       KEY_LEFT_SHIFT,
+    _XK_Shift_R,       KEY_RIGHT_SHIFT,
+    _XK_Control_L,     KEY_LEFT_CONTROL,
+    _XK_Control_R,     KEY_RIGHT_CONTROL,
+    _XK_Alt_L,         KEY_LEFT_ALT,
+    _XK_Alt_R,         KEY_RIGHT_ALT,
+    _XK_Super_L,       KEY_LEFT_SUPER,
+    _XK_Super_R,       KEY_RIGHT_SUPER
+];
+
+// The one-way aliases: several keysyms, one kit key. Kept OUT of the pairs table
+// because a table walked both ways must be a bijection, and these are not.
+const int<24> _XK_KEY_ALIASES = [
+    _XK_KP_Insert,        KEY_KP_0,
+    _XK_KP_End,           KEY_KP_1,
+    _XK_KP_Down,          KEY_KP_2,
+    _XK_KP_Page_Down,     KEY_KP_3,
+    _XK_KP_Left,          KEY_KP_4,
+    _XK_KP_Begin,         KEY_KP_5,
+    _XK_KP_Right,         KEY_KP_6,
+    _XK_KP_Home,          KEY_KP_7,
+    _XK_KP_Up,            KEY_KP_8,
+    _XK_KP_Page_Up,       KEY_KP_9,
+    _XK_KP_Delete,        KEY_KP_DECIMAL,
+    _XK_ISO_Level3_Shift, KEY_RIGHT_ALT
+];
+
+// Exported so a test can name the layer, as `vk_to_key` is.
+export function xk_to_key(int ks) -> int { return _glk_xk_to_key(ks); }
+export function key_to_xk(int key) -> int { return _glk_key_to_xk(key); }
+
+function _glk_xk_to_key(int ks) -> int {
+    if (ks >= 0x30 && ks <= 0x39) { return ks; }               // digits
+    if (ks >= 0x61 && ks <= 0x7a) { return ks - 32; }          // a..z -> KEY_A..KEY_Z
+    if (ks >= 0x41 && ks <= 0x5a) { return ks; }               // A..Z, one way
+    if (ks >= _XK_F1 && ks <= _XK_F1 + 11) { return KEY_F1 + (ks - _XK_F1); }
+    if (ks >= _XK_KP_0 && ks <= _XK_KP_0 + 9) { return KEY_KP_0 + (ks - _XK_KP_0); }
+    size_t n = len(_XK_KEY_PAIRS);
+    for (size_t i = 0; i < n; i += 2) {
+        if (_XK_KEY_PAIRS[i] == ks) { return _XK_KEY_PAIRS[i + 1]; }
+    }
+    size_t na = len(_XK_KEY_ALIASES);
+    for (size_t i = 0; i < na; i += 2) {
+        if (_XK_KEY_ALIASES[i] == ks) { return _XK_KEY_ALIASES[i + 1]; }
+    }
+    return 0;
+}
+
+function _glk_key_to_xk(int key) -> int {
+    if (key >= 48 && key <= 57) { return key; }
+    if (key >= 65 && key <= 90) { return key + 32; }   // the level-0 (lowercase) keysym
+    if (key >= KEY_F1 && key <= KEY_F1 + 11) { return _XK_F1 + (key - KEY_F1); }
+    if (key >= KEY_KP_0 && key <= KEY_KP_0 + 9) { return _XK_KP_0 + (key - KEY_KP_0); }
+    size_t n = len(_XK_KEY_PAIRS);
+    for (size_t i = 0; i < n; i += 2) {
+        if (_XK_KEY_PAIRS[i + 1] == key) { return _XK_KEY_PAIRS[i]; }
+    }
+    return 0;
+}
+
+function _xk_table_round_trips() -> bool {
+    size_t n = len(_XK_KEY_PAIRS);
+    for (size_t i = 0; i < n; i += 2) {
+        int ks = _XK_KEY_PAIRS[i];
+        int key = _XK_KEY_PAIRS[i + 1];
+        if (ks == 0 || key == 0) { return false; }
+        if (_glk_xk_to_key(ks) != key) { return false; }
+        if (_glk_key_to_xk(key) != ks) { return false; }
+    }
+    // Every alias must land on a key that has a way back, or the alias names a key
+    // no `key_down` question could ever ask about.
+    size_t na = len(_XK_KEY_ALIASES);
+    for (size_t i = 0; i < na; i += 2) {
+        if (_XK_KEY_ALIASES[i] == 0) { return false; }
+        if (_glk_xk_to_key(_XK_KEY_ALIASES[i]) != _XK_KEY_ALIASES[i + 1]) { return false; }
+        if (_glk_key_to_xk(_XK_KEY_ALIASES[i + 1]) == 0) { return false; }
+    }
+    return true;
+}
+
+function _xk_table_is_injective() -> bool {
+    size_t n = len(_XK_KEY_PAIRS);
+    for (size_t i = 0; i < n; i += 2) {
+        for (size_t j = i + 2; j < n; j += 2) {
+            if (_XK_KEY_PAIRS[i] == _XK_KEY_PAIRS[j]) { return false; }
+            if (_XK_KEY_PAIRS[i + 1] == _XK_KEY_PAIRS[j + 1]) { return false; }
+        }
+    }
+    return true;
+}
+
+#assert(_xk_table_is_injective(),
+        "gl_kit keysym table: a keysym or a kit key appears in two rows");
+#assert(_xk_table_round_trips(),
+        "gl_kit keysym table: a row is zero-filled, unreachable behind a range, or does not survive the round trip");
+
+// A keysym's character, for when no input method is open (Xutf8LookupString does
+// this itself when one is). Latin-1 keysyms ARE their code points, and since X11R6.9
+// every other character has the keysym 0x01000000 + code point. The legacy keysyms
+// of the 0x01a1..0x20ff blocks (Latin-2, Cyrillic, Greek, ...) are NOT translated
+// here and answer 0: reaching this path at all needs XOpenIM to have failed, which
+// on a working locale it does not.
+export function xk_to_unicode(int ks) -> int {
+    if ((ks >= 0x20 && ks <= 0x7e) || (ks >= 0xa0 && ks <= 0xff)) { return ks; }
+    if (ks >= 0x01000100 && ks <= 0x0110ffff) { return ks - 0x01000000; }
+    // The control keys WM_CHAR also reports, so both arms queue the same units.
+    if (ks == _XK_BackSpace) { return 8; }
+    if (ks == _XK_Tab) { return 9; }
+    if (ks == _XK_Return || ks == _XK_KP_Enter) { return 13; }
+    if (ks == _XK_Escape) { return 27; }
+    return 0;
+}
+
 #if (PLATFORM == "Windows")
 
 // The TRANSITIONS, consumed by reading, which is what a click is made of: a
@@ -2148,7 +2448,7 @@ export function min_size(Window* w, int minW, int minH) -> void {
     want.top = 0;
     want.right = w.width;
     want.bottom = w.height;
-    AdjustWindowRect(&want, w.input.style, 0);
+    _glk_frame(&want, w.input.style, GetDpiForWindow(w.hwnd));
     SetWindowPos(w.hwnd, Hwnd(), 0, 0, want.right - want.left, want.bottom - want.top,
                  _SWP_NOMOVE | _SWP_NOZORDER);
 }
@@ -2184,7 +2484,7 @@ export function resizable(Window* w, bool on) -> void {
     want.top = 0;
     want.right = w.width;
     want.bottom = w.height;
-    AdjustWindowRect(&want, style, 0);
+    _glk_frame(&want, style, GetDpiForWindow(w.hwnd));
     // SWP_FRAMECHANGED is the load-bearing flag: without it the new style bits
     // are set but the frame is never recomputed, so nothing visibly changes until
     // something else happens to invalidate it.
@@ -2378,19 +2678,25 @@ export function close(Window* w) -> void {
 
 #else
 
+// THE LINUX ARM: one `Window`, two surfaces behind it, chosen once per process by
+// the first `open`.
+//
+//   - HEADLESS, opt-in with GL_KIT_HEADLESS=1: an EGL SURFACELESS context drawing
+//     into an FBO that stands in for the window, so the whole draw path runs and
+//     `screenshot` reads it back. Nothing a window manager or a person supplies
+//     reaches it, so every input reader answers "nothing" (the goldens depend on
+//     that staying exactly so).
+//   - X11 otherwise: a real window through Xlib, with an EGL context on EGL's X11
+//     platform. On a Wayland desktop this is XWayland. docs/plans/x11_window_backend
+//     (private repo) is the design; the section names below follow it.
+//
+// No silent fallback between them (B7a decision 1): without GL_KIT_HEADLESS=1 and
+// without a reachable X display, `open` fails and says which.
+
 // The share-group root; see the Windows block.
 u8* _glk_shareRoot = null;
 
 function _glk_forget_share_root() -> void { _glk_shareRoot =@ null; }
-
-// A HEADLESS SURFACE, opt-in with GL_KIT_HEADLESS=1. An EGL SURFACELESS context -- no display, no window, no X server --
-// drawing into an FBO that stands in for the window, so the whole draw path runs
-// and `screenshot` reads it back. What the driver is (llvmpipe for a reproducible
-// golden) is the caller's environment, not decided here.
-//
-// There is no real X11 window here: everything a window manager or a person would supply -- keys, pointer, focus,
-// caption, clipboard -- answers "nothing" below, which is true of a surface nobody
-// can see.
 
 #from "libEGL.so.1" {
     extern function eglGetPlatformDisplay(u32 platform, u8* nativeDisplay,
@@ -2399,50 +2705,930 @@ function _glk_forget_share_root() -> void { _glk_shareRoot =@ null; }
     extern function eglBindAPI(u32 api) -> u32;
     extern function eglChooseConfig(u8* dpy, i32* attribs, u8** configs, i32 size,
                                     i32* numConfig) -> u32;
+    extern function eglGetConfigAttrib(u8* dpy, u8* config, i32 attr, i32* value) -> u32;
     extern function eglCreateContext(u8* dpy, u8* config, u8* shareContext,
                                      i32* attribs) -> u8*;
+    // The native window is an X11 `Window`, an XID: an integer, so it is declared as
+    // one (EGLNativeWindowType is `unsigned long` under the X11 platform).
+    extern function eglCreateWindowSurface(u8* dpy, u8* config, u64 win,
+                                           i32* attribs) -> u8*;
+    extern function eglDestroySurface(u8* dpy, u8* surface) -> u32;
     extern function eglMakeCurrent(u8* dpy, u8* draw, u8* read, u8* ctx) -> u32;
     extern function eglDestroyContext(u8* dpy, u8* ctx) -> u32;
+    extern function eglSwapBuffers(u8* dpy, u8* surface) -> u32;
+    extern function eglSwapInterval(u8* dpy, i32 interval) -> u32;
+    // What is current, so a resize arriving for a window other than the current one can
+    // rebuild THAT window's framebuffer in its own context and then hand back.
+    extern function eglGetCurrentContext() -> u8*;
+    extern function eglGetCurrentSurface(i32 readdraw) -> u8*;
     extern function eglGetError() -> i32;
     extern function eglGetProcAddress(char* name) -> u8*;
 }
 
 const u32 _EGL_PLATFORM_SURFACELESS_MESA = 0x31DD;
+// EGL_PLATFORM_X11_KHR (== _EXT). eglext.h is not included by anything here, so the
+// number is written out with the name it has there.
+const u32 _EGL_PLATFORM_X11_KHR = 0x31D5;
 const u32 _EGL_OPENGL_API = 0x30A2;
 const i32 _EGL_NONE = 0x3038;
+const i32 _EGL_DRAW = 0x3059;
+const i32 _EGL_READ = 0x305A;
 const i32 _EGL_SURFACE_TYPE = 0x3033;
+const i32 _EGL_WINDOW_BIT = 0x0004;
 const i32 _EGL_RENDERABLE_TYPE = 0x3040;
 const i32 _EGL_OPENGL_BIT = 0x0008;
+const i32 _EGL_RED_SIZE = 0x3024;
+const i32 _EGL_GREEN_SIZE = 0x3023;
+const i32 _EGL_BLUE_SIZE = 0x3022;
+const i32 _EGL_ALPHA_SIZE = 0x3021;
+const i32 _EGL_DEPTH_SIZE = 0x3025;
+const i32 _EGL_STENCIL_SIZE = 0x3026;
+const i32 _EGL_NATIVE_VISUAL_ID = 0x302E;
 const i32 _EGL_CONTEXT_MAJOR_VERSION = 0x3098;
 const i32 _EGL_CONTEXT_MINOR_VERSION = 0x30FB;
 const i32 _EGL_CONTEXT_OPENGL_PROFILE_MASK = 0x30FD;
 const i32 _EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT = 0x0001;
 
 // ONE display per process, initialized by the first `open` and never terminated:
-// every headless window's context lives on it, and there is nothing to gain by
-// taking it down between windows.
+// every window's context lives on it. Surfaceless for headless, the X11 platform
+// otherwise; a process is one or the other (see `_glk_mode`).
 u8* _glk_eglDisplay = null;
 u8* _glk_eglConfig = null;
 
-// Mesa answers eglGetProcAddress for core entry points too, so this one source
-// serves the whole binding set -- the Windows arm needs two.
+// 0 until the first `open` decides, then headless or X11 for the life of the process.
+const int _GLK_MODE_UNSET = 0;
+const int _GLK_MODE_HEADLESS = 1;
+const int _GLK_MODE_X11 = 2;
+int _glk_mode = 0;
+
+// Mesa answers eglGetProcAddress for core entry points too, and so does NVIDIA's
+// EGL, so this one source serves the whole binding set -- the Windows arm needs two.
 function _glk_proc(char* name) -> u8* {
     return eglGetProcAddress(name);
 }
 
+// Headless ONLY when asked (GL_KIT_HEADLESS=1), never inferred from a missing display.
+// A headless window answers no input, no resize and no pacing, so a caller that wanted
+// a real one must hear that it has none (plan Q12) rather than get a stand-in that
+// quietly fails its checks: with no display, `open` errors and a window test skips.
+function _glk_headless_requested() -> bool {
+    char* v = getenv("GL_KIT_HEADLESS");
+    return v !=@ null && string(v) == "1";
+}
+
+function _glk_egl_error(string what) -> string {
+    return `{what}: eglGetError=0x{to_hex(int(eglGetError()))}`;
+}
+
+function _glk_egl_init(u8* dpy, string* err) -> bool {
+    i32 major = 0;
+    i32 minor = 0;
+    if (eglInitialize(dpy, &major, &minor) == 0) {
+        *err = _glk_egl_error("eglInitialize");
+        return false;
+    }
+    // Desktop GL, the profile the kit's shaders are written against.
+    if (eglBindAPI(_EGL_OPENGL_API) == 0) {
+        *err = _glk_egl_error("eglBindAPI(OpenGL)");
+        return false;
+    }
+    return true;
+}
+
+// The headless display and its one config. Surfaceless: no native display to name,
+// and a config asked for no surface type at all, since nothing is ever presented.
+function _glk_egl_display(string* err) -> bool {
+    if (_glk_eglDisplay !=@ null) { return true; }
+    u8* dpy = eglGetPlatformDisplay(_EGL_PLATFORM_SURFACELESS_MESA, null, null);
+    if (dpy ==@ null) {
+        *err = _glk_egl_error("eglGetPlatformDisplay(surfaceless)");
+        return false;
+    }
+    if (!_glk_egl_init(dpy, err)) { return false; }
+    i32<5> cattr = [_EGL_RENDERABLE_TYPE, _EGL_OPENGL_BIT, _EGL_SURFACE_TYPE, 0, _EGL_NONE];
+    u8* cfg = null;
+    i32 n = 0;
+    if (eglChooseConfig(dpy, begin(cattr), &cfg, 1, &n) == 0 || n < 1) {
+        *err = _glk_egl_error("eglChooseConfig");
+        return false;
+    }
+    _glk_eglDisplay =@ dpy;
+    _glk_eglConfig =@ cfg;
+    return true;
+}
+
+// --- Xlib --------------------------------------------------------------------
+//
+// Hand-written, like the Win32 block: a few dozen declarations. XIDs (Window, Atom,
+// Time, Colormap, Cursor, KeySym) are `unsigned long`, so u64; pointers (Display*,
+// XIM, XIC, Visual*) are u8*. Struct layouts were measured against the system
+// headers (the plan's section 4.2); `_glk_x11_layout_ok` asserts the sizes.
+
+export struct XAnyEvent {
+    i32 type;
+    u64 serial;
+    i32 send_event;
+    u8* display;
+    u64 window;
+};
+
+// XKeyEvent and XButtonEvent are the same shape; `detail` is keycode or button.
+export struct XInputEvent {
+    i32 type;
+    u64 serial;
+    i32 send_event;
+    u8* display;
+    u64 window;
+    u64 root;
+    u64 subwindow;
+    u64 time;
+    i32 x;
+    i32 y;
+    i32 x_root;
+    i32 y_root;
+    u32 state;
+    u32 detail;
+    i32 same_screen;
+};
+
+export struct XConfigureEvent {
+    i32 type;
+    u64 serial;
+    i32 send_event;
+    u8* display;
+    u64 event;
+    u64 window;
+    i32 x;
+    i32 y;
+    i32 width;
+    i32 height;
+    i32 border_width;
+    u64 above;
+    i32 override_redirect;
+};
+
+export struct XFocusChangeEvent {
+    i32 type;
+    u64 serial;
+    i32 send_event;
+    u8* display;
+    u64 window;
+    i32 mode;
+    i32 detail;
+};
+
+export struct XClientMessageEvent {
+    i32 type;
+    u64 serial;
+    i32 send_event;
+    u8* display;
+    u64 window;
+    u64 message_type;
+    i32 format;
+    i64<5> data;
+};
+
+export struct XSelectionRequestEvent {
+    i32 type;
+    u64 serial;
+    i32 send_event;
+    u8* display;
+    u64 owner;
+    u64 requestor;
+    u64 selection;
+    u64 target;
+    u64 property;
+    u64 time;
+};
+
+export struct XSelectionEvent {
+    i32 type;
+    u64 serial;
+    i32 send_event;
+    u8* display;
+    u64 requestor;
+    u64 selection;
+    u64 target;
+    u64 property;
+    u64 time;
+};
+
+export struct XPropertyEvent {
+    i32 type;
+    u64 serial;
+    i32 send_event;
+    u8* display;
+    u64 window;
+    u64 atom;
+    u64 time;
+    i32 state;
+};
+
+export struct XErrorEvent {
+    i32 type;
+    u8* display;
+    u64 resourceid;
+    u64 serial;
+    u8 error_code;
+    u8 request_code;
+    u8 minor_code;
+};
+
+export struct XVisualInfo {
+    u8* visual;
+    u64 visualid;
+    i32 screen;
+    i32 depth;
+    i32 cls;
+    u64 red_mask;
+    u64 green_mask;
+    u64 blue_mask;
+    i32 colormap_size;
+    i32 bits_per_rgb;
+};
+
+export struct XSetWindowAttributes {
+    u64 background_pixmap;
+    u64 background_pixel;
+    u64 border_pixmap;
+    u64 border_pixel;
+    i32 bit_gravity;
+    i32 win_gravity;
+    i32 backing_store;
+    u64 backing_planes;
+    u64 backing_pixel;
+    i32 save_under;
+    i64 event_mask;
+    i64 do_not_propagate_mask;
+    i32 override_redirect;
+    u64 colormap;
+    u64 cursor;
+};
+
+export struct XSizeHints {
+    i64 flags;
+    i32 x;
+    i32 y;
+    i32 width;
+    i32 height;
+    i32 min_width;
+    i32 min_height;
+    i32 max_width;
+    i32 max_height;
+    i32 width_inc;
+    i32 height_inc;
+    i32 min_aspect_x;
+    i32 min_aspect_y;
+    i32 max_aspect_x;
+    i32 max_aspect_y;
+    i32 base_width;
+    i32 base_height;
+    i32 win_gravity;
+};
+
+export struct XWMHints {
+    i64 flags;
+    i32 input;
+    i32 initial_state;
+    u64 icon_pixmap;
+    u64 icon_window;
+    i32 icon_x;
+    i32 icon_y;
+    u64 icon_mask;
+    u64 window_group;
+};
+
+export struct XClassHint {
+    char* res_name;
+    char* res_class;
+};
+
+export struct XModifierKeymap {
+    i32 max_keypermod;
+    u8* modifiermap;
+};
+
+struct PollFd {
+    i32 fd;
+    i16 events;
+    i16 revents;
+};
+
+// SIZES, CHECKED WHILE THE MODULE COMPILES. A wrong layout does not fail: it reads a
+// neighbouring field and hands back a plausible wrong number.
+// XrmValue (X11/Xresource.h): an unsigned int size, then the address.
+export struct XrmValue {
+    u32 size;
+    char* addr;
+};
+
+function _glk_x11_layout_ok() -> bool {
+    return sizeof<XrmValue>() == 16
+        && sizeof<XAnyEvent>() == 40 && sizeof<XInputEvent>() == 96
+        && sizeof<XConfigureEvent>() == 88 && sizeof<XFocusChangeEvent>() == 48
+        && sizeof<XClientMessageEvent>() == 96 && sizeof<XSelectionRequestEvent>() == 80
+        && sizeof<XSelectionEvent>() == 72 && sizeof<XPropertyEvent>() == 64
+        && sizeof<XErrorEvent>() == 40 && sizeof<XVisualInfo>() == 64
+        && sizeof<XSetWindowAttributes>() == 112 && sizeof<XSizeHints>() == 80
+        && sizeof<XWMHints>() == 56 && sizeof<XClassHint>() == 16;
+}
+#assert(_glk_x11_layout_ok(), "gl_kit: an Xlib struct does not have the size the C headers give it");
+
+#from "libX11.so.6" {
+    extern function XInitThreads() -> i32;
+    extern function XOpenDisplay(char* name) -> u8*;
+    extern function XDefaultRootWindow(u8* dpy) -> u64;
+    extern function XConnectionNumber(u8* dpy) -> i32;
+    extern function XSetErrorHandler(u8* handler) -> u8*;
+    extern function XSetIOErrorHandler(u8* handler) -> u8*;
+    extern function XSetIOErrorExitHandler(u8* dpy, u8* handler, u8* userData) -> void;
+    extern function XInternAtom(u8* dpy, char* name, i32 onlyIfExists) -> u64;
+    extern function XGetVisualInfo(u8* dpy, i64 mask, XVisualInfo* tmpl, i32* n) -> XVisualInfo*;
+    extern function XCreateColormap(u8* dpy, u64 w, u8* visual, i32 alloc) -> u64;
+    extern function XCreateWindow(u8* dpy, u64 parent, i32 x, i32 y, u32 w, u32 h, u32 border,
+                                  i32 depth, u32 cls, u8* visual, u64 mask,
+                                  XSetWindowAttributes* attrs) -> u64;
+    extern function XCreateSimpleWindow(u8* dpy, u64 parent, i32 x, i32 y, u32 w, u32 h,
+                                        u32 border, u64 borderPixel, u64 background) -> u64;
+    extern function XDestroyWindow(u8* dpy, u64 w) -> i32;
+    extern function XMapWindow(u8* dpy, u64 w) -> i32;
+    extern function XMoveResizeWindow(u8* dpy, u64 w, i32 x, i32 y, u32 width, u32 height) -> i32;
+    extern function XResizeWindow(u8* dpy, u64 w, u32 width, u32 height) -> i32;
+    extern function XSelectInput(u8* dpy, u64 w, i64 mask) -> i32;
+    extern function XStoreName(u8* dpy, u64 w, char* name) -> i32;
+    extern function XChangeProperty(u8* dpy, u64 w, u64 prop, u64 type, i32 format, i32 mode,
+                                    u8* data, i32 nelements) -> i32;
+    extern function XGetWindowProperty(u8* dpy, u64 w, u64 prop, i64 offset, i64 length,
+                                       i32 del, u64 reqType, u64* actualType, i32* actualFormat,
+                                       u64* nitems, u64* bytesAfter, u8** prop) -> i32;
+    extern function XDeleteProperty(u8* dpy, u64 w, u64 prop) -> i32;
+    // The resource manager, for Xft.dpi (plan 3.5, Q5). The database is built from the
+    // root's RESOURCE_MANAGER property as read NOW, not XResourceManagerString's copy,
+    // which is taken once at XOpenDisplay and so would never see an xrdb change.
+    extern function XrmInitialize() -> void;
+    extern function XrmGetStringDatabase(char* data) -> u8*;
+    extern function XrmGetResource(u8* db, char* name, char* cls, char** type,
+                                   XrmValue* value) -> i32;
+    extern function XrmDestroyDatabase(u8* db) -> void;
+    extern function XSetWMProtocols(u8* dpy, u64 w, u64* protocols, i32 count) -> i32;
+    extern function XSetWMNormalHints(u8* dpy, u64 w, XSizeHints* hints) -> void;
+    extern function XSetWMHints(u8* dpy, u64 w, XWMHints* hints) -> i32;
+    extern function XSetClassHint(u8* dpy, u64 w, XClassHint* hint) -> i32;
+    extern function XCreateFontCursor(u8* dpy, u32 shape) -> u64;
+    extern function XDefineCursor(u8* dpy, u64 w, u64 cursor) -> i32;
+    extern function XPending(u8* dpy) -> i32;
+    extern function XNextEvent(u8* dpy, u8* ev) -> i32;
+    extern function XCheckTypedWindowEvent(u8* dpy, u64 w, i32 type, u8* ev) -> i32;
+    extern function XFilterEvent(u8* ev, u64 w) -> i32;
+    extern function XSendEvent(u8* dpy, u64 w, i32 propagate, i64 mask, u8* ev) -> i32;
+    extern function XFlush(u8* dpy) -> i32;
+    extern function XSync(u8* dpy, i32 discard) -> i32;
+    extern function XFree(u8* p) -> i32;
+    extern function XkbKeycodeToKeysym(u8* dpy, u8 keycode, i32 group, i32 level) -> u64;
+    extern function XkbSetDetectableAutoRepeat(u8* dpy, i32 detectable, i32* supported) -> i32;
+    extern function XkbGetIndicatorState(u8* dpy, u32 deviceSpec, u32* state) -> i32;
+    extern function XGetModifierMapping(u8* dpy) -> XModifierKeymap*;
+    extern function XFreeModifiermap(XModifierKeymap* m) -> i32;
+    extern function XRefreshKeyboardMapping(u8* ev) -> i32;
+    extern function XLookupString(u8* ev, char* buf, i32 bytes, u64* keysym, u8* status) -> i32;
+    extern function XSetLocaleModifiers(char* mods) -> char*;
+    extern function XOpenIM(u8* dpy, u8* db, char* resName, char* resClass) -> u8*;
+    // VARIADIC, name/value pairs ending in a null name. Declared with the fixed
+    // arguments `open` passes, then `...`, so the call goes out with the SysV
+    // varargs convention.
+    extern function XCreateIC(u8* im, char* n1, i64 v1, char* n2, u64 v2, char* n3, u64 v3,
+                              u8* end, ...) -> u8*;
+    extern function XDestroyIC(u8* ic) -> void;
+    extern function XSetICFocus(u8* ic) -> void;
+    extern function XUnsetICFocus(u8* ic) -> void;
+    extern function Xutf8LookupString(u8* ic, u8* ev, char* buf, i32 bytes, u64* keysym,
+                                      i32* status) -> i32;
+    extern function XQueryPointer(u8* dpy, u64 w, u64* rootRet, u64* childRet, i32* rootX,
+                                  i32* rootY, i32* winX, i32* winY, u32* mask) -> i32;
+    extern function XTranslateCoordinates(u8* dpy, u64 src, u64 dst, i32 x, i32 y,
+                                          i32* dx, i32* dy, u64* child) -> i32;
+    extern function XSetInputFocus(u8* dpy, u64 w, i32 revertTo, u64 time) -> i32;
+    extern function XSetSelectionOwner(u8* dpy, u64 selection, u64 owner, u64 time) -> i32;
+    extern function XGetSelectionOwner(u8* dpy, u64 selection) -> u64;
+    extern function XConvertSelection(u8* dpy, u64 selection, u64 target, u64 prop,
+                                      u64 requestor, u64 time) -> i32;
+    extern function XExtendedMaxRequestSize(u8* dpy) -> i64;
+    extern function XMaxRequestSize(u8* dpy) -> i64;
+}
+
+#from "libc.so.6" {
+    extern function setlocale(i32 category, char* locale) -> char*;
+    extern function poll(PollFd* fds, u64 n, i32 timeoutMs) -> i32;
+    extern function getpid() -> i32;
+    extern function gethostname(char* name, size_t len) -> i32;
+}
+
+const i32 _LC_CTYPE = 0;   // glibc's numbering
+
+// Event types (X.h).
+const i32 _KeyPress = 2;
+const i32 _KeyRelease = 3;
+const i32 _ButtonPress = 4;
+const i32 _ButtonRelease = 5;
+const i32 _MotionNotify = 6;
+const i32 _EnterNotify = 7;
+const i32 _LeaveNotify = 8;
+const i32 _FocusIn = 9;
+const i32 _FocusOut = 10;
+const i32 _DestroyNotify = 17;
+const i32 _ConfigureNotify = 22;
+const i32 _PropertyNotify = 28;
+const i32 _SelectionClear = 29;
+const i32 _SelectionRequest = 30;
+const i32 _SelectionNotify = 31;
+const i32 _ClientMessage = 33;
+const i32 _MappingNotify = 34;
+
+// Event masks.
+const i64 _KeyPressMask = 1;
+const i64 _KeyReleaseMask = 2;
+const i64 _ButtonPressMask = 4;
+const i64 _ButtonReleaseMask = 8;
+const i64 _EnterWindowMask = 16;
+const i64 _LeaveWindowMask = 32;
+const i64 _PointerMotionMask = 64;
+const i64 _ExposureMask = 32768;
+const i64 _StructureNotifyMask = 131072;
+const i64 _SubstructureNotifyMask = 524288;
+const i64 _SubstructureRedirectMask = 1048576;
+const i64 _FocusChangeMask = 2097152;
+const i64 _PropertyChangeMask = 4194304;
+
+// Modifier and button state bits.
+const u32 _ShiftMask = 1;
+const u32 _ControlMask = 4;
+const u32 _Button1Mask = 256;
+const u32 _Button2Mask = 512;
+const u32 _Button3Mask = 1024;
+
+// Focus event modes and details.
+const i32 _NotifyGrab = 1;
+const i32 _NotifyUngrab = 2;
+const i32 _NotifyPointer = 5;
+
+// Window attribute value masks.
+const u64 _CWBackPixmap = 1;
+const u64 _CWBorderPixel = 8;
+const u64 _CWEventMask = 2048;
+const u64 _CWColormap = 8192;
+
+// Size and WM hint flags.
+const i64 _USPosition = 1;
+const i64 _USSize = 2;
+const i64 _PMinSize = 16;
+const i64 _PMaxSize = 32;
+const i64 _InputHint = 1;
+const i64 _StateHint = 2;
+const i64 _XUrgencyHint = 256;
+
+const i64 _VisualIDMask = 1;
+const u32 _InputOutput = 1;
+const i32 _PropModeReplace = 0;
+const i32 _PropertyNewValue = 0;
+const i32 _PropertyDelete = 1;
+const i32 _RevertToParent = 2;
+const u64 _XA_ATOM = 4;
+const u64 _XA_CARDINAL = 6;
+const u64 _XA_STRING = 31;
+const u32 _XC_left_ptr = 68;
+const u32 _XkbUseCoreKbd = 0x0100;
+const u32 _XkbNumLockIndicator = 0x02;
+const i64 _XIMPreeditNothing = 0x0008;
+const i64 _XIMStatusNothing = 0x0400;
+const i32 _XLookupChars = 2;
+const i32 _XLookupBoth = 4;
+const i32 _XBufferOverflow = -1;
+const i16 _POLLIN = 1;
+
+// --- per-window input state ----------------------------------------------------
+//
+// THE SAME SPLIT AS WndProcState ON WINDOWS: everything the event pump writes lives
+// here, one block per window in stable slots, because one `poll` drains the whole
+// connection and has to update windows other than the one it was called with. The
+// pump finds a block by XID; `Window.input` borrows it.
+//
+// Held keys are indexed by KIT key, not by keycode: the question `key_down` is asked
+// is in kit keys, and storing in the asking vocabulary needs no translation back.
+const int _GLK_KEY_COUNT = 512;
+
+export struct X11State {
+    u64 xwin;            // the live marker: 0 = free slot
+    bool quit;
+    int minW;
+    int minH;
+    bool fixed;          // resizable(false)
+    bool<512> keyDown;
+    int[] keyQueue;      // kit keys, oldest first
+    int[] charQueue;     // UTF-16 code units, matching WM_CHAR
+    int mouseX;
+    int mouseY;
+    float wheel;
+    float wheelX;
+    bool<8> mouseDown;
+    bool<8> mousePressed;
+    bool<8> mouseReleased;
+    bool resized;
+    bool sizeStale;
+    int newW;
+    int newH;
+    int exitKey;         // a kit key, 0 = none
+    bool focusFlag;      // from FocusIn/FocusOut
+    bool netStateSeen;   // _NET_WM_STATE has been read at least once
+    bool netFocused;     // _NET_WM_STATE_FOCUSED, when the WM advertises it
+    bool maximized;
+    bool urgent;
+    u8* ic;              // this window's input context, or null without an IM
+    // The last placement seen while NOT maximized, which is what `placement`
+    // reports while maximized (the Windows arm's restored rect).
+    bool haveNormal;
+    int normX;
+    int normY;
+    int normW;
+    int normH;
+};
+
+stable_array<X11State, 4> _glk_xstates;
+
+function _glk_reset_xstate(X11State* s) -> void {
+    s.xwin = 0;
+    s.quit = false;
+    s.minW = 0;
+    s.minH = 0;
+    s.fixed = false;
+    memset(begin(s.keyDown), 0, _GLK_KEY_COUNT);
+    clear(s.keyQueue);
+    clear(s.charQueue);
+    s.mouseX = 0;
+    s.mouseY = 0;
+    s.wheel = 0.0;
+    s.wheelX = 0.0;
+    memset(begin(s.mouseDown), 0, 8);
+    memset(begin(s.mousePressed), 0, 8);
+    memset(begin(s.mouseReleased), 0, 8);
+    s.resized = false;
+    s.sizeStale = false;
+    s.newW = 0;
+    s.newH = 0;
+    s.exitKey = 0;
+    s.focusFlag = false;
+    s.netStateSeen = false;
+    s.netFocused = false;
+    s.maximized = false;
+    s.urgent = false;
+    s.ic =@ null;
+    s.haveNormal = false;
+    s.normX = 0;
+    s.normY = 0;
+    s.normW = 0;
+    s.normH = 0;
+}
+
+function _glk_new_xstate() -> X11State* {
+    for 0..len(_glk_xstates) : i {
+        X11State* free = at(_glk_xstates, i);
+        if (free.xwin == 0) {
+            _glk_reset_xstate(free);
+            return free;
+        }
+    }
+    X11State* fresh = push_empty(_glk_xstates);
+    _glk_reset_xstate(fresh);
+    return fresh;
+}
+
+function _glk_xstate_for(u64 xwin) -> X11State* {
+    if (xwin == 0) { return null; }
+    for 0..len(_glk_xstates) : i {
+        X11State* s = at(_glk_xstates, i);
+        if (s.xwin == xwin) { return s; }
+    }
+    return null;
+}
+
+u64 _glk_clipWin = 0;
+string _glk_clipText;
+bool _glk_clipOwned = false;
+
+// An outgoing INCR transfer: the requestor deletes the property, we write the next
+// chunk, a zero-length chunk ends it (ICCCM 2.7.2).
+struct _GlkIncrOut {
+    u64 requestor;
+    u64 property;
+    u64 type;
+    string bytes;
+    size_t offset;
+    bool done;
+};
+_GlkIncrOut[] _glk_incrOut;
+
+// --- the display, once per process (plan D5, D6, D7) -------------------------
+
+u8* _glk_xdpy = null;
+u64 _glk_xroot = 0;
+u8* _glk_xvisual = null;
+i32 _glk_xdepth = 0;
+u64 _glk_xcolormap = 0;
+u64 _glk_xcursor = 0;
+u8* _glk_xim = null;
+// THE CONNECTION IS GONE (the server died, or XWayland went away). Set by the I/O
+// error handlers; from then on no Xlib call is safe on this display, so every
+// entry point checks it and every window reads as asked to close.
+bool _glk_xdead = false;
+int _glk_xerrors = 0;
+int _glk_xlastError = 0;
+// The last server timestamp seen on an event. Selections and focus requests want a
+// real time rather than CurrentTime (ICCCM 2.1); 0 is CurrentTime, the fallback.
+u64 _glk_xtime = 0;
+// Which ModN bits carry Alt and Super, read from the server rather than assumed.
+u32 _glk_xaltMask = 8;
+u32 _glk_xsuperMask = 64;
+// What the window manager says it supports (_NET_SUPPORTED, plan D7).
+u64[] _glk_xnetSupported;
+
+u64 _glk_A_WM_PROTOCOLS = 0;
+u64 _glk_A_WM_DELETE_WINDOW = 0;
+u64 _glk_A_NET_WM_PING = 0;
+u64 _glk_A_NET_WM_NAME = 0;
+u64 _glk_A_NET_WM_PID = 0;
+u64 _glk_A_WM_CLIENT_MACHINE = 0;
+u64 _glk_A_UTF8_STRING = 0;
+u64 _glk_A_NET_SUPPORTED = 0;
+u64 _glk_A_NET_WM_STATE = 0;
+u64 _glk_A_NET_WM_STATE_FOCUSED = 0;
+u64 _glk_A_NET_WM_STATE_MAXIMIZED_VERT = 0;
+u64 _glk_A_NET_WM_STATE_MAXIMIZED_HORZ = 0;
+u64 _glk_A_NET_WM_STATE_DEMANDS_ATTENTION = 0;
+u64 _glk_A_NET_ACTIVE_WINDOW = 0;
+u64 _glk_A_CLIPBOARD = 0;
+u64 _glk_A_TARGETS = 0;
+u64 _glk_A_INCR = 0;
+u64 _glk_A_TEXT = 0;
+u64 _glk_A_TEXT_PLAIN_UTF8 = 0;
+u64 _glk_A_GLK_CLIP = 0;
+u64 _glk_A_RESOURCE_MANAGER = 0;
+
+// THE SCREEN'S SCALE (plan 3.5, Q5): Xft.dpi / 96, the setting every X toolkit reads
+// (GTK, Qt, Xft itself), so one line in ~/.Xresources sizes this UI and the rest alike.
+// 1.0 when it is unset, which is what X has always meant by "no scaling".
+double _glk_xscale = 1.0;
+bool _glk_xrmReady = false;
+
+// Read Xft.dpi from the root's RESOURCE_MANAGER property as it is NOW (xrdb rewrites
+// it), through Xrm so the patterns xrdb allows (`*dpi`, `Xft*dpi`) match as they do
+// for every other client. A value outside 48..960 dpi is a typo, not a screen, and is
+// ignored rather than turning the UI into a postage stamp or a billboard.
+function _glk_read_scale() -> void {
+    double s = 1.0;
+    if (!_glk_xrmReady) {
+        XrmInitialize();
+        _glk_xrmReady = true;
+    }
+    u64 type = 0;
+    i32 fmt = 0;
+    u64 n = 0;
+    u64 after = 0;
+    u8* data = null;
+    // Length in 32-bit units: 4 MB, far past any real resource database.
+    if (XGetWindowProperty(_glk_xdpy, _glk_xroot, _glk_A_RESOURCE_MANAGER, 0, 1048576, 0,
+                           _XA_STRING, &type, &fmt, &n, &after, &data) == 0
+        && data !=@ null) {
+        // Xlib NUL-terminates format-8 property data, which Xrm needs.
+        u8* db = XrmGetStringDatabase(data);
+        if (db !=@ null) {
+            char* vtype = null;
+            XrmValue v;
+            if (XrmGetResource(db, "Xft.dpi", "Xft.Dpi", &vtype, &v) != 0 && v.addr !=@ null) {
+                double dpi = 0.0;
+                if (parse_double(string(v.addr), &dpi) && dpi >= 48.0 && dpi <= 960.0) {
+                    s = dpi / 96.0;
+                }
+            }
+            XrmDestroyDatabase(db);
+        }
+        XFree(data);
+    }
+    _glk_xscale = s;
+}
+
+// XLIB'S DEFAULT ERROR HANDLERS EXIT THE PROCESS (plan D6). A protocol error -- a
+// request racing a window the WM just destroyed is enough -- would otherwise print
+// and call exit(), taking the app down from inside an unrelated draw call. These
+// record and carry on.
+function _glk_x_error(u8* dpy, XErrorEvent* e) -> i32 {
+    ++_glk_xerrors;
+    _glk_xlastError = e.error_code;
+    return 0;
+}
+
+function _glk_x_io_error(u8* dpy) -> i32 {
+    _glk_xdead = true;
+    return 0;
+}
+
+// Called when the connection is lost (libX11 1.7+). Returning, rather than the
+// default exit(), is what keeps the process alive; the display is unusable after.
+function _glk_x_io_exit(u8* dpy, u8* userData) -> void {
+    _glk_xdead = true;
+    for 0..len(_glk_xstates) : i {
+        X11State* s = at(_glk_xstates, i);
+        if (s.xwin != 0) { s.quit = true; }
+    }
+}
+
+function _glk_atom(char* name) -> u64 {
+    return XInternAtom(_glk_xdpy, name, 0);
+}
+
+function _glk_net_supported(u64 atom) -> bool {
+    for _glk_xnetSupported : a { if (*a == atom) { return true; } }
+    return false;
+}
+
+// A property of format 32 as atoms (Atom is `unsigned long`, so 8 bytes each in
+// the returned data on LP64). Empty when absent.
+function _glk_read_atoms(u64 win, u64 prop, u64[]* out) -> void {
+    clear(*out);
+    u64 type = 0;
+    i32 fmt = 0;
+    u64 n = 0;
+    u64 after = 0;
+    u8* data = null;
+    if (XGetWindowProperty(_glk_xdpy, win, prop, 0, 4096, 0, _XA_ATOM, &type, &fmt, &n,
+                           &after, &data) != 0) { return; }
+    if (data ==@ null) { return; }
+    if (fmt == 32) {
+        u64* atoms = data;
+        for 0..n : i { push(*out, atoms[i]); }
+    }
+    XFree(data);
+}
+
+// Which ModN carries Alt and which carries Super: the server says, and while Mod1
+// and Mod4 are the common answer they are a convention, not the protocol.
+function _glk_read_modifier_map() -> void {
+    XModifierKeymap* m = XGetModifierMapping(_glk_xdpy);
+    if (m ==@ null) { return; }
+    for 3..8 : mod {
+        for 0..m.max_keypermod : k {
+            u8 kc = m.modifiermap[mod * m.max_keypermod + k];
+            if (kc == 0) { continue; }
+            int ks = int(XkbKeycodeToKeysym(_glk_xdpy, kc, 0, 0));
+            if (ks == _XK_Alt_L || ks == _XK_Alt_R) { _glk_xaltMask = u32(1) << u32(mod); }
+            if (ks == _XK_Super_L || ks == _XK_Super_R) { _glk_xsuperMask = u32(1) << u32(mod); }
+        }
+    }
+    XFreeModifiermap(m);
+}
+
+// The input method, for composed and non-Latin text. The user's own first
+// (XMODIFIERS, e.g. fcitx), then Xlib's built-in one, which still composes from
+// the locale's Compose table. setlocale is what makes either work at all: without
+// it the IM runs in the C locale and composes nothing.
+function _glk_open_im() -> void {
+    setlocale(_LC_CTYPE, "");
+    XSetLocaleModifiers("");
+    _glk_xim =@ XOpenIM(_glk_xdpy, null, null, null);
+    if (_glk_xim ==@ null) {
+        XSetLocaleModifiers("@im=none");
+        _glk_xim =@ XOpenIM(_glk_xdpy, null, null, null);
+    }
+}
+
+function _glk_x_display(string* err) -> bool {
+    if (_glk_xdpy !=@ null) { return true; }
+    XInitThreads();
+    u8* dpy = XOpenDisplay(null);
+    if (dpy ==@ null) {
+        char* d = getenv("DISPLAY");
+        string shown = d ==@ null ? string("unset") : `"{string(d)}"`;
+        *err = `gl_kit: cannot open an X display (DISPLAY {shown}): run under X11 or `
+               + string("XWayland, or set GL_KIT_HEADLESS=1 to render offscreen through EGL");
+        return false;
+    }
+    _glk_xdpy =@ dpy;
+    XSetErrorHandler(c_callback(_glk_x_error));
+    XSetIOErrorHandler(c_callback(_glk_x_io_error));
+    XSetIOErrorExitHandler(dpy, c_callback(_glk_x_io_exit), null);
+    _glk_xroot = XDefaultRootWindow(dpy);
+
+    _glk_A_WM_PROTOCOLS = _glk_atom("WM_PROTOCOLS");
+    _glk_A_WM_DELETE_WINDOW = _glk_atom("WM_DELETE_WINDOW");
+    _glk_A_NET_WM_PING = _glk_atom("_NET_WM_PING");
+    _glk_A_NET_WM_NAME = _glk_atom("_NET_WM_NAME");
+    _glk_A_NET_WM_PID = _glk_atom("_NET_WM_PID");
+    _glk_A_WM_CLIENT_MACHINE = _glk_atom("WM_CLIENT_MACHINE");
+    _glk_A_UTF8_STRING = _glk_atom("UTF8_STRING");
+    _glk_A_NET_SUPPORTED = _glk_atom("_NET_SUPPORTED");
+    _glk_A_NET_WM_STATE = _glk_atom("_NET_WM_STATE");
+    _glk_A_NET_WM_STATE_FOCUSED = _glk_atom("_NET_WM_STATE_FOCUSED");
+    _glk_A_NET_WM_STATE_MAXIMIZED_VERT = _glk_atom("_NET_WM_STATE_MAXIMIZED_VERT");
+    _glk_A_NET_WM_STATE_MAXIMIZED_HORZ = _glk_atom("_NET_WM_STATE_MAXIMIZED_HORZ");
+    _glk_A_NET_WM_STATE_DEMANDS_ATTENTION = _glk_atom("_NET_WM_STATE_DEMANDS_ATTENTION");
+    _glk_A_NET_ACTIVE_WINDOW = _glk_atom("_NET_ACTIVE_WINDOW");
+    _glk_A_CLIPBOARD = _glk_atom("CLIPBOARD");
+    _glk_A_TARGETS = _glk_atom("TARGETS");
+    _glk_A_INCR = _glk_atom("INCR");
+    _glk_A_TEXT = _glk_atom("TEXT");
+    _glk_A_TEXT_PLAIN_UTF8 = _glk_atom("text/plain;charset=utf-8");
+    _glk_A_GLK_CLIP = _glk_atom("_GLK_CLIPBOARD");
+    _glk_A_RESOURCE_MANAGER = _glk_atom("RESOURCE_MANAGER");
+
+    // The scale, and a watch on the root for xrdb changing it (the pump re-reads it).
+    _glk_read_scale();
+    XSelectInput(dpy, _glk_xroot, _PropertyChangeMask);
+
+    // HELD KEYS SEND PRESSES ONLY (plan 3.3). X's default auto-repeat sends a fake
+    // KeyRelease before every repeated KeyPress, which makes `key_down` flicker and
+    // queues a fresh press per repeat -- and ui_gl makes its own repeat from
+    // `key_down`, so the OS one must not show through. With this the stream has the
+    // Windows shape and "queue only if not already held" carries over unchanged.
+    i32 supported = 0;
+    XkbSetDetectableAutoRepeat(dpy, 1, &supported);
+
+    _glk_read_modifier_map();
+    _glk_read_atoms(_glk_xroot, _glk_A_NET_SUPPORTED, &_glk_xnetSupported);
+    _glk_open_im();
+
+    // THE CLIPBOARD'S OWN WINDOW (plan 3.7): unmapped, one per process, so a copy
+    // outlives the window it was made in. PropertyChange for INCR reads.
+    _glk_clipWin = XCreateSimpleWindow(dpy, _glk_xroot, 0, 0, 1, 1, 0, 0, 0);
+    XSelectInput(dpy, _glk_clipWin, _PropertyChangeMask);
+    return true;
+}
+
+// The EGL display on the X11 platform, a window-capable config, and the X visual
+// THAT CONFIG needs (plan 3.1): a window made with another visual can fail
+// eglCreateWindowSurface with EGL_BAD_MATCH or come out in the wrong format.
+// Alpha 0, because an alpha channel on a composited desktop makes the window
+// translucent wherever the UI writes alpha below 1.
+function _glk_x_egl(string* err) -> bool {
+    if (_glk_eglDisplay !=@ null) { return true; }
+    u8* dpy = eglGetPlatformDisplay(_EGL_PLATFORM_X11_KHR, _glk_xdpy, null);
+    if (dpy ==@ null) {
+        *err = _glk_egl_error("eglGetPlatformDisplay(X11)");
+        return false;
+    }
+    if (!_glk_egl_init(dpy, err)) { return false; }
+    i32<17> cattr = [_EGL_SURFACE_TYPE, _EGL_WINDOW_BIT, _EGL_RENDERABLE_TYPE, _EGL_OPENGL_BIT,
+                     _EGL_RED_SIZE, 8, _EGL_GREEN_SIZE, 8, _EGL_BLUE_SIZE, 8,
+                     _EGL_ALPHA_SIZE, 0, _EGL_DEPTH_SIZE, 24, _EGL_STENCIL_SIZE, 8, _EGL_NONE];
+    u8* cfg = null;
+    i32 n = 0;
+    if (eglChooseConfig(dpy, begin(cattr), &cfg, 1, &n) == 0 || n < 1) {
+        *err = _glk_egl_error("eglChooseConfig(window, RGB8, depth 24, stencil 8)");
+        return false;
+    }
+    i32 vid = 0;
+    eglGetConfigAttrib(dpy, cfg, _EGL_NATIVE_VISUAL_ID, &vid);
+    XVisualInfo tmpl;
+    tmpl.visualid = vid;
+    i32 nv = 0;
+    XVisualInfo* vi = XGetVisualInfo(_glk_xdpy, _VisualIDMask, &tmpl, &nv);
+    if (vi ==@ null || nv < 1) {
+        *err = `gl_kit: the EGL config's X visual 0x{to_hex(int(vid))} is not on this display`;
+        return false;
+    }
+    _glk_xvisual =@ vi.visual;
+    _glk_xdepth = vi.depth;
+    XFree(vi);
+    _glk_xcolormap = XCreateColormap(_glk_xdpy, _glk_xroot, _glk_xvisual, 0);
+    _glk_xcursor = XCreateFontCursor(_glk_xdpy, _XC_left_ptr);
+    _glk_eglDisplay =@ dpy;
+    _glk_eglConfig =@ cfg;
+    return true;
+}
+
+// --- window ------------------------------------------------------------------
+
 export struct Window {
     u8* ctx;          // the EGL context; null once closed
+    u8* surface;      // the EGL window surface (X11); null headless
+    u64 xwin;         // the X window; 0 headless
+    X11State* input;  // the X11 input block; null headless. A borrow, as on Windows.
     int width;
     int height;
     bool ready;
-    // THE WINDOW'S FRAMEBUFFER: a surfaceless context has no default one, so this
-    // FBO is what "the window" is. `fbo` repeats `frame.fbo` for the shared code,
-    // which reads `w.fbo` on both platforms.
+    // THE WINDOW'S FRAMEBUFFER, an FBO on both kinds of surface. Headless, because a
+    // surfaceless context has none. On X11, because Mesa resizes a window surface's
+    // buffer only at the next swap: drawn into directly, every frame between a resize and
+    // its swap would land in the old size (measured on llvmpipe; Windows resizes the
+    // default framebuffer at once). The FBO is resized the moment `poll` sees the new
+    // size, and `swap` blits it into the window.
     Target frame;
     u32 fbo;
-    // Set by `request_close`: nothing else can ask a surface nobody can see to
-    // close, so this is the loop's only way out.
+    u32 depthRb;   // X11: the frame's depth-stencil, which the window's config had
+    // Set by `request_close` on a headless surface: nothing else can ask a surface
+    // nobody can see to close. An X11 window keeps this in `input.quit`.
     bool quit;
+    // Mapped by the first `swap`, as on Windows, so the first thing on screen is a
+    // drawn frame.
+    bool mapped;
+    bool showMaximized;
     // The renderer's own state, per window because the renderer is instanced
     // per window. Its GL objects must die BEFORE the context, so `close` releases
     // them by hand and zeroes the ids -- see the note there.
@@ -2455,58 +3641,68 @@ export struct Window {
     // mean "the window" -- see render_to.
     int surfaceW;
     int surfaceH;
+    // Frame timing and pacing, as on Windows. Headless keeps the old answers (no
+    // clock, no pacing) so the goldens stay deterministic.
+    u64 frameTimer;
+    bool frameTimerStarted;
+    int targetFps;
+    u64 paceTimer;
+    bool pacing;
 };
 
 destructor Window { this.close(); }
 
-function _glk_headless_requested() -> bool {
-    char* v = getenv("GL_KIT_HEADLESS");
-    return v !=@ null && string(v) == string("1");
+function _glk_is_x11(Window* w) -> bool { return w.input !=@ null; }
+
+// The UTF-16 units of a UTF-8 buffer, queued as WM_CHAR queues them. Surrogate pairs
+// above U+FFFF, as on Windows. A malformed byte is skipped rather than guessed at.
+function _glk_queue_utf8(X11State* st, char* buf, int n) -> void {
+    int i = 0;
+    while (i < n) {
+        int b = u8(buf[i]);
+        int cp = 0;
+        int extra = 0;
+        if (b < 0x80) { cp = b; }
+        else if (b >= 0xc0 && b < 0xe0) { cp = b & 0x1f; extra = 1; }
+        else if (b >= 0xe0 && b < 0xf0) { cp = b & 0x0f; extra = 2; }
+        else if (b >= 0xf0 && b < 0xf8) { cp = b & 0x07; extra = 3; }
+        else { ++i; continue; }
+        if (i + extra >= n) { break; }   // a sequence cut off at the end
+        bool ok = true;
+        for 1..(extra + 1) : k {
+            int c = u8(buf[i + k]);
+            if ((c & 0xc0) != 0x80) { ok = false; }
+            cp = (cp << 6) | (c & 0x3f);
+        }
+        i += extra + 1;
+        if (!ok) { continue; }
+        _glk_queue_cp(st, cp);
+    }
 }
 
-function _glk_egl_error(string what) -> string {
-    return `{what}: eglGetError=0x{to_hex(int(eglGetError()))}`;
+function _glk_queue_cp(X11State* st, int cp) -> void {
+    if (cp <= 0) { return; }
+    if (cp >= 0x10000) {
+        int v = cp - 0x10000;
+        push(st.charQueue, 0xd800 + (v >> 10));
+        push(st.charQueue, 0xdc00 + (v & 0x3ff));
+    } else {
+        push(st.charQueue, cp);
+    }
 }
 
-// The display and its one config, once. Surfaceless: no native display to name,
-// and a config asked for no surface type at all, since nothing is ever presented.
-function _glk_egl_display(string* err) -> bool {
-    if (_glk_eglDisplay !=@ null) { return true; }
-    u8* dpy = eglGetPlatformDisplay(_EGL_PLATFORM_SURFACELESS_MESA, null, null);
-    if (dpy ==@ null) {
-        *err = _glk_egl_error(string("eglGetPlatformDisplay(surfaceless)"));
-        return false;
+// --- open --------------------------------------------------------------------
+
+export function open(string title, int width, int height) -> GlResult<Window> {
+    if (_glk_mode == _GLK_MODE_UNSET) {
+        _glk_mode = _glk_headless_requested() ? _GLK_MODE_HEADLESS : _GLK_MODE_X11;
     }
-    i32 major = 0;
-    i32 minor = 0;
-    if (eglInitialize(dpy, &major, &minor) == u32(0)) {
-        *err = _glk_egl_error(string("eglInitialize"));
-        return false;
-    }
-    // Desktop GL, the profile the kit's shaders are written against.
-    if (eglBindAPI(_EGL_OPENGL_API) == u32(0)) {
-        *err = _glk_egl_error(string("eglBindAPI(OpenGL)"));
-        return false;
-    }
-    i32<5> cattr = [_EGL_RENDERABLE_TYPE, _EGL_OPENGL_BIT, _EGL_SURFACE_TYPE, 0, _EGL_NONE];
-    u8* cfg = null;
-    i32 n = 0;
-    if (eglChooseConfig(dpy, begin(cattr), &cfg, 1, &n) == u32(0) || n < 1) {
-        *err = _glk_egl_error(string("eglChooseConfig"));
-        return false;
-    }
-    _glk_eglDisplay =@ dpy;
-    _glk_eglConfig =@ cfg;
-    return true;
+    if (_glk_mode == _GLK_MODE_HEADLESS) { return _glk_open_headless(width, height); }
+    return _glk_open_x11(title, width, height);
 }
 
 // `title` is unused: a headless surface has no caption to put it in.
-export function open(string title, int width, int height) -> GlResult<Window> {
-    if (!_glk_headless_requested()) {
-        return GlResult<Window>::error(string(
-            "gl_kit: no X11 window backend yet; set GL_KIT_HEADLESS=1 to render "
-            "offscreen through EGL instead"));
-    }
+function _glk_open_headless(int width, int height) -> GlResult<Window> {
     Window w;
     w.width = width;
     w.height = height;
@@ -2525,13 +3721,13 @@ export function open(string title, int width, int height) -> GlResult<Window> {
     w.ctx =@ eglCreateContext(_glk_eglDisplay, _glk_eglConfig, _glk_shareRoot,
                               begin(xattr));
     if (w.ctx ==@ null) {
-        return GlResult<Window>::error(_glk_egl_error(string("eglCreateContext(GL 3.3 core)")));
+        return GlResult<Window>::error(_glk_egl_error("eglCreateContext(GL 3.3 core)"));
     }
     ++_glk_shareRefs;
     if (_glk_shareRoot ==@ null) { _glk_shareRoot =@ w.ctx; }
 
-    if (eglMakeCurrent(_glk_eglDisplay, null, null, w.ctx) == u32(0)) {
-        return GlResult<Window>::error(_glk_egl_error(string("eglMakeCurrent")));
+    if (eglMakeCurrent(_glk_eglDisplay, null, null, w.ctx) == 0) {
+        return GlResult<Window>::error(_glk_egl_error("eglMakeCurrent"));
     }
 
     if (!_glk_prepare_gl(&w, &err)) { return GlResult<Window>::error(err); }
@@ -2550,115 +3746,1263 @@ export function open(string title, int width, int height) -> GlResult<Window> {
     return GlResult<Window>::ok(w);
 }
 
-// Nothing to pump: no window manager sends a headless surface anything.
-export function poll(Window* w) -> bool { return !w.quit; }
-export function should_close(Window* w) -> bool { return w.quit; }
-export function request_close(Window* w) -> void { w.quit = true; }
-// Nothing to present: the frame is read back from the FBO, not shown.
-export function swap(Window* w) -> void { }
+// --- the X11 window's framebuffer (see Window.frame) ---------------------------
+
+// Free the frame. In the window's own context, which the caller has made current: an
+// FBO is a container object and means nothing in another one.
+function _glk_drop_frame(Window* w) -> void {
+    if (w.frame.fbo != 0) { glDeleteFramebuffers(1, &w.frame.fbo); w.frame.fbo = 0; }
+    if (w.frame.tex.id != 0) { glDeleteTextures(1, &w.frame.tex.id); w.frame.tex.id = 0; }
+    if (w.depthRb != 0) { glDeleteRenderbuffers(1, &w.depthRb); w.depthRb = 0; }
+    w.fbo = 0;
+}
+
+// (Re)build the frame at `width` x `height`, bind it and set the viewport to it. The
+// old contents go, as a resized window's default framebuffer's do.
+function _glk_build_frame(Window* w, int width, int height, string* err) -> bool {
+    _glk_drop_frame(w);
+    GlResult<Target> fr = target(width, height);
+    if (fr.tag == GlResult<Target>::error) {
+        *err = `window framebuffer: {fr.error}`;
+        return false;
+    }
+    w.frame = move(fr.ok);
+    glGenRenderbuffers(1, &w.depthRb);
+    glBindRenderbuffer(GL_RENDERBUFFER, w.depthRb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, w.frame.fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER,
+                              w.depthRb);
+    int status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        *err = `window framebuffer incomplete: status={status}`;
+        return false;
+    }
+    w.fbo = w.frame.fbo;
+    _glk_windowFbo = w.fbo;
+    glViewport(0, 0, width, height);
+    return true;
+}
+
+// The window's size hints: the minimum, and for a fixed window min == max == now.
+function _glk_apply_size_hints(Window* w) -> void {
+    XSizeHints h;
+    X11State* st = w.input;
+    if (st.fixed) {
+        h.flags = _PMinSize | _PMaxSize;
+        h.min_width = w.width;
+        h.min_height = w.height;
+        h.max_width = w.width;
+        h.max_height = w.height;
+    } else if (st.minW > 0 || st.minH > 0) {
+        h.flags = _PMinSize;
+        h.min_width = st.minW;
+        h.min_height = st.minH;
+    }
+    XSetWMNormalHints(_glk_xdpy, w.xwin, &h);
+}
+
+function _glk_open_x11(string title, int width, int height) -> GlResult<Window> {
+    Window w;
+    w.width = width;
+    w.height = height;
+    w.surfaceW = width;
+    w.surfaceH = height;
+
+    string err;
+    if (!_glk_x_display(&err)) { return GlResult<Window>::error(err); }
+    if (_glk_xdead) {
+        return GlResult<Window>::error("gl_kit: the X connection has been lost");
+    }
+    if (!_glk_x_egl(&err)) { return GlResult<Window>::error(err); }
+
+    w.input =@ _glk_new_xstate();
+
+    XSetWindowAttributes a;
+    a.background_pixmap = 0;   // None: no server clear to white before the first frame
+    a.border_pixel = 0;
+    a.colormap = _glk_xcolormap;
+    a.event_mask = _KeyPressMask | _KeyReleaseMask | _ButtonPressMask | _ButtonReleaseMask
+                 | _PointerMotionMask | _EnterWindowMask | _LeaveWindowMask
+                 | _FocusChangeMask | _StructureNotifyMask | _PropertyChangeMask
+                 | _ExposureMask;
+    w.xwin = XCreateWindow(_glk_xdpy, _glk_xroot, 0, 0, width, height, 0,
+                           _glk_xdepth, _InputOutput, _glk_xvisual,
+                           _CWBackPixmap | _CWBorderPixel | _CWEventMask | _CWColormap, &a);
+    if (w.xwin == 0) {
+        return GlResult<Window>::error(`XCreateWindow failed (X error {_glk_xlastError})`);
+    }
+    w.input.xwin = w.xwin;
+
+    // The title both ways: WM_NAME for old window managers, _NET_WM_NAME in UTF-8 for
+    // everything current.
+    XStoreName(_glk_xdpy, w.xwin, data(title));
+    XChangeProperty(_glk_xdpy, w.xwin, _glk_A_NET_WM_NAME, _glk_A_UTF8_STRING, 8,
+                    _PropModeReplace, data(title), i32(len(title)));
+
+    // WM_CLASS (plan Q4): the class is what a window rule matches. RESOURCE_NAME is
+    // Xlib's own convention for overriding the instance name.
+    char* rn = getenv("RESOURCE_NAME");
+    string resName = rn ==@ null ? string("phorm") : string(rn);
+    string resClass = "Phorm";
+    XClassHint ch;
+    ch.res_name =@ data(resName);
+    ch.res_class =@ data(resClass);
+    XSetClassHint(_glk_xdpy, w.xwin, &ch);
+
+    // Close through the WM's button, and answer its liveness pings.
+    u64<2> protocols = [_glk_A_WM_DELETE_WINDOW, _glk_A_NET_WM_PING];
+    XSetWMProtocols(_glk_xdpy, w.xwin, begin(protocols), 2);
+
+    // _NET_WM_PID with WM_CLIENT_MACHINE, as EWMH asks: a WM may use them to kill a
+    // window that stops answering pings. Format-32 data is an array of `long`.
+    i64 pid = getpid();
+    XChangeProperty(_glk_xdpy, w.xwin, _glk_A_NET_WM_PID, _XA_CARDINAL, 32,
+                    _PropModeReplace, &pid, 1);
+    char<256> host;
+    memset(begin(host), 0, 256);
+    if (gethostname(begin(host), 255) == 0) {
+        string hs = begin(host);
+        XChangeProperty(_glk_xdpy, w.xwin, _glk_A_WM_CLIENT_MACHINE, _XA_STRING, 8,
+                        _PropModeReplace, data(hs), i32(len(hs)));
+    }
+
+    // input = True: ICCCM's Passive focus model, so no WM_TAKE_FOCUS to get right.
+    XWMHints hints;
+    hints.flags = _InputHint | _StateHint;
+    hints.input = 1;
+    hints.initial_state = 1;   // NormalState
+    XSetWMHints(_glk_xdpy, w.xwin, &hints);
+    _glk_apply_size_hints(&w);
+    XDefineCursor(_glk_xdpy, w.xwin, _glk_xcursor);
+
+    if (_glk_xim !=@ null) {
+        w.input.ic =@ XCreateIC(_glk_xim, "inputStyle", _XIMPreeditNothing | _XIMStatusNothing,
+                                "clientWindow", w.xwin, "focusWindow", w.xwin, null);
+    }
+
+    i32<7> xattr = [_EGL_CONTEXT_MAJOR_VERSION, 3, _EGL_CONTEXT_MINOR_VERSION, 3,
+                    _EGL_CONTEXT_OPENGL_PROFILE_MASK, _EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                    _EGL_NONE];
+    w.ctx =@ eglCreateContext(_glk_eglDisplay, _glk_eglConfig, _glk_shareRoot, begin(xattr));
+    if (w.ctx ==@ null) {
+        return GlResult<Window>::error(_glk_egl_error("eglCreateContext(GL 3.3 core)"));
+    }
+    ++_glk_shareRefs;
+    if (_glk_shareRoot ==@ null) { _glk_shareRoot =@ w.ctx; }
+
+    w.surface =@ eglCreateWindowSurface(_glk_eglDisplay, _glk_eglConfig, w.xwin, null);
+    if (w.surface ==@ null) {
+        return GlResult<Window>::error(_glk_egl_error("eglCreateWindowSurface"));
+    }
+    if (eglMakeCurrent(_glk_eglDisplay, w.surface, w.surface, w.ctx) == 0) {
+        return GlResult<Window>::error(_glk_egl_error("eglMakeCurrent"));
+    }
+    if (!_glk_prepare_gl(&w, &err)) { return GlResult<Window>::error(err); }
+    if (!_glk_build_frame(&w, width, height, &err)) { return GlResult<Window>::error(err); }
+
+    // VSYNC, CHECKED (plan 3.1): a refused interval must not become an unthrottled
+    // loop. `pace` bounds the rate either way once a target is set, which ui_gl
+    // always does, so a refusal costs nothing but is not silently trusted.
+    eglSwapInterval(_glk_eglDisplay, 1);
+
+    XFlush(_glk_xdpy);
+    w.ready = true;
+    return GlResult<Window>::ok(w);
+}
+
+// --- the event pump (plan 3.2) -----------------------------------------------
+
+function _glk_event_time(i32 type, u8* raw) -> void {
+    if (type == _KeyPress || type == _KeyRelease || type == _ButtonPress
+        || type == _ButtonRelease || type == _MotionNotify) {
+        XInputEvent* e = raw;
+        _glk_xtime = e.time;
+    } else if (type == _PropertyNotify) {
+        XPropertyEvent* p = raw;
+        _glk_xtime = p.time;
+    }
+}
+
+function _glk_release_held(X11State* st) -> void {
+    memset(begin(st.keyDown), 0, _GLK_KEY_COUNT);
+    // A button held when focus leaves is reported RELEASED, not forgotten, as on
+    // Windows: otherwise a drag begun here never ends.
+    for 0..8 : b {
+        if (st.mouseDown[b]) { st.mouseReleased[b] = true; }
+    }
+    memset(begin(st.mouseDown), 0, 8);
+}
+
+function _glk_key_of(XInputEvent* e) -> int {
+    // The group is in bits 13-14 of the core state (XkbGroupForCoreState).
+    i32 group = i32((e.state >> 13) & u32(3));
+    u64 ks = XkbKeycodeToKeysym(_glk_xdpy, u8(e.detail), group, 0);
+    if (ks == 0 && group != 0) { ks = XkbKeycodeToKeysym(_glk_xdpy, u8(e.detail), 0, 0); }
+    return _glk_xk_to_key(int(ks));
+}
+
+function _glk_on_key_press(X11State* st, u8* raw) -> void {
+    XInputEvent* e = raw;
+    int key = _glk_key_of(e);
+    if (key > 0 && key < _GLK_KEY_COUNT) {
+        // Queued only on the first press, as on Windows (:1169). With detectable
+        // auto-repeat a held key sends presses only, so this is what keeps the OS
+        // repeat out of the queue.
+        if (!st.keyDown[key]) { push(st.keyQueue, key); }
+        st.keyDown[key] = true;
+        if (st.exitKey != 0 && key == st.exitKey) { st.quit = true; }
+    }
+    // The text, which is a different event from the key (Shift+1 is the key `1` and
+    // the character `!`). Through the IM when there is one: it composes, and it is
+    // what turns a keysym into UTF-8 for every script.
+    char<64> buf;
+    if (st.ic !=@ null) {
+        u64 ks = 0;
+        i32 status = 0;
+        i32 n = Xutf8LookupString(st.ic, raw, begin(buf), 64, &ks, &status);
+        if (status == _XBufferOverflow) {
+            char<1024> big;
+            n = Xutf8LookupString(st.ic, raw, begin(big), 1024, &ks, &status);
+            if (status == _XLookupChars || status == _XLookupBoth) { _glk_queue_utf8(st, begin(big), n); }
+        } else if (status == _XLookupChars || status == _XLookupBoth) {
+            _glk_queue_utf8(st, begin(buf), n);
+        }
+        return;
+    }
+    // No IM: the keysym the modifiers select, then its character. NOT XLookupString's
+    // text buffer, which is Latin-1.
+    u64 ks2 = 0;
+    XLookupString(raw, begin(buf), 64, &ks2, null);
+    int cp = xk_to_unicode(int(ks2));
+    // Ctrl+letter is a control character, as WM_CHAR reports it.
+    if ((e.state & _ControlMask) != 0 && cp >= 0x40 && cp < 0x80) { cp = cp & 0x1f; }
+    _glk_queue_cp(st, cp);
+}
+
+function _glk_on_button(X11State* st, u8* raw, bool press) -> void {
+    XInputEvent* e = raw;
+    st.mouseX = e.x;
+    st.mouseY = e.y;
+    u32 b = e.detail;
+    // Buttons 4-7 are the wheel, presses only (each notch is a press and a release).
+    if (b >= 4 && b <= 7) {
+        if (!press) { return; }
+        if (b == 4) { st.wheel += 1.0; }
+        else if (b == 5) { st.wheel -= 1.0; }
+        else if (b == 6) { st.wheelX -= 1.0; }   // left (plan 3.4: convention, measured at M3)
+        else { st.wheelX += 1.0; }
+        return;
+    }
+    // X: 1 left, 2 middle, 3 right, 8/9 back/forward. Kit: 0 left, 1 right, 2 middle.
+    int kb = -1;
+    if (b == 1) { kb = 0; }
+    else if (b == 3) { kb = 1; }
+    else if (b == 2) { kb = 2; }
+    else if (b == 8) { kb = 3; }
+    else if (b == 9) { kb = 4; }
+    if (kb < 0) { return; }
+    if (press) {
+        st.mouseDown[kb] = true;
+        st.mousePressed[kb] = true;
+    } else {
+        st.mouseDown[kb] = false;
+        st.mouseReleased[kb] = true;
+    }
+}
+
+function _glk_read_net_state(X11State* st) -> void {
+    u64[] atoms;
+    _glk_read_atoms(st.xwin, _glk_A_NET_WM_STATE, &atoms);
+    bool vert = false;
+    bool horz = false;
+    bool foc = false;
+    for atoms : a {
+        if (*a == _glk_A_NET_WM_STATE_MAXIMIZED_VERT) { vert = true; }
+        if (*a == _glk_A_NET_WM_STATE_MAXIMIZED_HORZ) { horz = true; }
+        if (*a == _glk_A_NET_WM_STATE_FOCUSED) { foc = true; }
+    }
+    st.maximized = vert && horz;
+    st.netFocused = foc;
+    st.netStateSeen = true;
+}
+
+function _glk_dispatch(X11State* st, i32 type, u8* raw) -> void {
+    if (type == _KeyPress) { _glk_on_key_press(st, raw); return; }
+    if (type == _KeyRelease) {
+        XInputEvent* e = raw;
+        int key = _glk_key_of(e);
+        if (key > 0 && key < _GLK_KEY_COUNT) { st.keyDown[key] = false; }
+        return;
+    }
+    if (type == _ButtonPress) { _glk_on_button(st, raw, true); return; }
+    if (type == _ButtonRelease) { _glk_on_button(st, raw, false); return; }
+    if (type == _MotionNotify || type == _EnterNotify || type == _LeaveNotify) {
+        XInputEvent* e = raw;
+        st.mouseX = e.x;
+        st.mouseY = e.y;
+        return;
+    }
+    if (type == _FocusIn || type == _FocusOut) {
+        XFocusChangeEvent* f = raw;
+        // Grab transitions and pointer-only focus are not the keyboard moving.
+        if (f.mode == _NotifyGrab || f.mode == _NotifyUngrab || f.detail == _NotifyPointer) { return; }
+        if (type == _FocusIn) {
+            st.focusFlag = true;
+            if (st.ic !=@ null) { XSetICFocus(st.ic); }
+            if (st.urgent) {
+                st.urgent = false;
+                XWMHints h;
+                h.flags = _InputHint | _StateHint;
+                h.input = 1;
+                h.initial_state = 1;
+                XSetWMHints(_glk_xdpy, st.xwin, &h);
+            }
+        } else {
+            st.focusFlag = false;
+            if (st.ic !=@ null) { XUnsetICFocus(st.ic); }
+            // LOSING FOCUS RELEASES EVERYTHING HELD, as on Windows (:1147): the
+            // release goes to whoever took focus.
+            _glk_release_held(st);
+        }
+        return;
+    }
+    if (type == _ConfigureNotify) {
+        XConfigureEvent* c = raw;
+        if (c.width != st.newW || c.height != st.newH) {
+            st.newW = c.width;
+            st.newH = c.height;
+            st.resized = true;
+            st.sizeStale = true;
+        }
+        return;
+    }
+    if (type == _DestroyNotify) { st.quit = true; return; }
+    if (type == _PropertyNotify) {
+        XPropertyEvent* p = raw;
+        if (p.atom == _glk_A_NET_WM_STATE) { _glk_read_net_state(st); }
+        return;
+    }
+    if (type == _ClientMessage) {
+        XClientMessageEvent* m = raw;
+        if (m.message_type != _glk_A_WM_PROTOCOLS) { return; }
+        u64 proto = m.data[0];
+        if (proto == _glk_A_WM_DELETE_WINDOW) { st.quit = true; return; }
+        if (proto == _glk_A_NET_WM_PING) {
+            // Echo to the root, `window` replaced (EWMH 6.1).
+            m.window = _glk_xroot;
+            XSendEvent(_glk_xdpy, _glk_xroot, 0, _SubstructureNotifyMask | _SubstructureRedirectMask, raw);
+        }
+        return;
+    }
+}
+
+// ONE DRAIN FOR THE WHOLE CONNECTION, like PeekMessageW with a null HWND: every
+// window's events are delivered by whichever `poll` runs, routed by XID.
+//
+// UNBOUNDED, as on Windows (:1433): a queued event is seen this frame. Motion and
+// resize events cost one assignment each, so a flood is a flood of stores and the
+// last one wins, which is the coalescing the plan asks for without a second pass.
+function _glk_pump() -> void {
+    if (_glk_xdpy ==@ null || _glk_xdead) { return; }
+    while (!_glk_xdead && XPending(_glk_xdpy) > 0) {
+        u64<24> ev;
+        XNextEvent(_glk_xdpy, begin(ev));
+        u8* raw = begin(ev);
+        XAnyEvent* any = raw;
+        i32 type = any.type;
+        _glk_event_time(type, raw);
+        // THE IM FIRST: a compose sequence's keys are consumed here and come back as
+        // one KeyPress carrying the composed text.
+        if (XFilterEvent(raw, 0) != 0) { continue; }
+        if (type == _MappingNotify) {
+            XRefreshKeyboardMapping(raw);
+            _glk_read_modifier_map();
+            continue;
+        }
+        // THE ROOT: only RESOURCE_MANAGER matters (xrdb, so the scale may have moved).
+        // A WM changes other root properties often (_NET_ACTIVE_WINDOW on every focus
+        // change); those cost one comparison each.
+        if (any.window == _glk_xroot) {
+            if (type == _PropertyNotify) {
+                XPropertyEvent* p = raw;
+                if (p.atom == _glk_A_RESOURCE_MANAGER) { _glk_read_scale(); }
+            }
+            continue;
+        }
+        // THE CLIPBOARD WINDOW BEFORE THE SLOT SCAN (plan 3.7): it is no kit window,
+        // so left to the scan its events would find no slot and be dropped.
+        if (_glk_clip_event(type, raw)) { continue; }
+        X11State* st = _glk_xstate_for(any.window);
+        if (st ==@ null) { continue; }
+        _glk_dispatch(st, type, raw);
+    }
+}
+
+function _glk_apply_resize(Window* w) -> void {
+    if (!w.input.sizeStale) { return; }
+    w.input.sizeStale = false;
+    w.width = w.input.newW;
+    w.height = w.input.newH;
+    w.surfaceW = w.width;
+    w.surfaceH = w.height;
+    // IN THIS WINDOW'S CONTEXT. With two windows the current one may be the other: the
+    // frame is rebuilt here and the caller's context handed back, so a `poll` changes
+    // nothing about what the caller is drawing into.
+    u8* prevCtx = eglGetCurrentContext();
+    bool other = prevCtx !=@ w.ctx;
+    u8* prevDraw = null;
+    u8* prevRead = null;
+    u32 prevFbo = _glk_windowFbo;
+    if (other) {
+        prevDraw =@ eglGetCurrentSurface(_EGL_DRAW);
+        prevRead =@ eglGetCurrentSurface(_EGL_READ);
+        eglMakeCurrent(_glk_eglDisplay, w.surface, w.surface, w.ctx);
+    }
+    string err;
+    if (!_glk_build_frame(w, w.width, w.height, &err)) {
+        // No framebuffer means nothing can be drawn: closing says so where a silent
+        // black window would not.
+        print(`gl_kit: {err}; closing the window`);
+        w.input.quit = true;
+    }
+    if (other) {
+        eglMakeCurrent(_glk_eglDisplay, prevDraw, prevRead, prevCtx);
+        _glk_windowFbo = prevFbo;
+    }
+}
+
+// A RESIZE IS APPLIED HERE, before the caller draws, as on Windows.
+export function poll(Window* w) -> bool {
+    if (!_glk_is_x11(w)) { return !w.quit; }
+    _glk_pump();
+    if (_glk_xdead) { w.input.quit = true; }
+    _glk_apply_resize(w);
+    return !w.input.quit;
+}
+
+export function should_close(Window* w) -> bool {
+    if (!_glk_is_x11(w)) { return w.quit; }
+    return w.input.quit;
+}
+
+export function request_close(Window* w) -> void {
+    if (!_glk_is_x11(w)) { w.quit = true; return; }
+    w.input.quit = true;
+}
+
+// Present, then map once: the first thing on screen is a drawn frame.
+export function swap(Window* w) -> void {
+    if (!_glk_is_x11(w) || _glk_xdead) { return; }
+    // The frame into the window, then present. A window buffer Mesa has not resized yet
+    // clips the blit; the swap resizes it, and the next frame lands whole. (A scissor
+    // left on would clip it too; nothing in the kit or ui_gl uses one.)
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, w.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, w.width, w.height, 0, 0, w.width, w.height,
+                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    eglSwapBuffers(_glk_eglDisplay, w.surface);
+    glBindFramebuffer(GL_FRAMEBUFFER, w.fbo);
+    if (!w.mapped) {
+        if (w.showMaximized) {
+            u64<2> st = [_glk_A_NET_WM_STATE_MAXIMIZED_VERT, _glk_A_NET_WM_STATE_MAXIMIZED_HORZ];
+            XChangeProperty(_glk_xdpy, w.xwin, _glk_A_NET_WM_STATE, _XA_ATOM, 32,
+                            _PropModeReplace, begin(st), 2);
+        }
+        XMapWindow(_glk_xdpy, w.xwin);
+        w.mapped = true;
+    }
+    XFlush(_glk_xdpy);
+}
 
 export function make_current(Window* w) -> bool {
     if (w.ctx ==@ null) { return false; }
-    if (eglMakeCurrent(_glk_eglDisplay, null, null, w.ctx) == u32(0)) { return false; }
+    if (_glk_is_x11(w)) {
+        if (_glk_xdead) { return false; }
+        if (eglMakeCurrent(_glk_eglDisplay, w.surface, w.surface, w.ctx) == 0) { return false; }
+    } else if (eglMakeCurrent(_glk_eglDisplay, null, null, w.ctx) == 0) {
+        return false;
+    }
     _glk_windowFbo = w.fbo;
     return true;
 }
 
 export function close(Window* w) -> void {
-    if (w.ctx ==@ null) { w.ready = false; return; }
-    // THIS window's context, for the same reason as on Windows: a VAO and an FBO
-    // mean nothing outside the context that made them.
-    eglMakeCurrent(_glk_eglDisplay, null, null, w.ctx);
-    // The frame is this window's own and dies with it, before the context does --
-    // its field destructor would run after the context is gone.
-    if (w.frame.fbo != 0) { glDeleteFramebuffers(1, &w.frame.fbo); w.frame.fbo = 0; }
-    if (w.frame.tex.id != 0) { glDeleteTextures(1, &w.frame.tex.id); w.frame.tex.id = 0; }
-    w.fbo = 0;
-    _glk_release_renderer(w, true);
-    eglMakeCurrent(_glk_eglDisplay, null, null, null);
-    eglDestroyContext(_glk_eglDisplay, w.ctx);
-    w.ctx =@ null;
+    if (w.ctx ==@ null && w.xwin == 0) { w.ready = false; return; }
+    bool x11 = _glk_is_x11(w);
+    // A LOST CONNECTION TAKES THE CONTEXT WITH IT: no EGL or Xlib call on it is
+    // safe, so the ids are let go of rather than deleted.
+    if (x11 && _glk_xdead) {
+        w.ctx =@ null;
+        w.surface =@ null;
+        w.xwin = 0;
+        w.input.xwin = 0;
+        w.input =@ null;
+        w.ready = false;
+        return;
+    }
+    if (w.ctx !=@ null) {
+        // THIS window's context, for the same reason as on Windows: a VAO and an FBO
+        // mean nothing outside the context that made them.
+        if (x11) { eglMakeCurrent(_glk_eglDisplay, w.surface, w.surface, w.ctx); }
+        else { eglMakeCurrent(_glk_eglDisplay, null, null, w.ctx); }
+        // The frame is this window's own and dies with it, before the context does --
+        // its field destructor would run after the context is gone.
+        _glk_drop_frame(w);
+        _glk_release_renderer(w, true);
+        eglMakeCurrent(_glk_eglDisplay, null, null, null);
+        if (w.surface !=@ null) { eglDestroySurface(_glk_eglDisplay, w.surface); w.surface =@ null; }
+        eglDestroyContext(_glk_eglDisplay, w.ctx);
+        w.ctx =@ null;
+    }
+    if (x11) {
+        if (w.input.ic !=@ null) { XDestroyIC(w.input.ic); w.input.ic =@ null; }
+        if (w.xwin != 0) { XDestroyWindow(_glk_xdpy, w.xwin); }
+        XFlush(_glk_xdpy);
+        w.xwin = 0;
+        // HAND THE SLOT BACK: clearing the XID is the release.
+        w.input.xwin = 0;
+        w.input =@ null;
+    }
     w.ready = false;
 }
 
-// EVERY Windows entry point is mirrored, not just the ones drawing needs. The
-// contract this block is keeping is "the consumer compiles unchanged", and it is
-// only as good as its least-covered function: one missing name fails the build
-// just as hard as twenty.
-export function min_size(Window* w, int minW, int minH) -> void { }
-export function resizable(Window* w, bool on) -> void { }
-// No window manager has been asked where anything is, so there is no placement to report
-// or to set: `ok` false and `false` are the answers, not placeholders.
+// --- size --------------------------------------------------------------------
+
+export function took_resize(Window* w) -> bool {
+    if (!_glk_is_x11(w) || !w.input.resized) { return false; }
+    w.input.resized = false;
+    return true;
+}
+
+// The smallest client area, as WM_NORMAL_HINTS' minimum (ICCCM 4.1.2.3). A window
+// already smaller than the new minimum is grown to it, as Windows' clamp does.
+export function min_size(Window* w, int minW, int minH) -> void {
+    if (!_glk_is_x11(w) || _glk_xdead) { return; }
+    w.input.minW = minW;
+    w.input.minH = minH;
+    _glk_apply_size_hints(w);
+    int nw = w.width < minW ? minW : w.width;
+    int nh = w.height < minH ? minH : w.height;
+    if (nw != w.width || nh != w.height) { XResizeWindow(_glk_xdpy, w.xwin, nw, nh); }
+    // XSYNC, NOT XFLUSH: the round trip puts the server's ConfigureNotify in our queue
+    // before this returns, so the next `poll` sees the new size, as Windows' synchronous
+    // clamp does. Under a WM the WM decides when; it arrives at a later poll.
+    XSync(_glk_xdpy, 0);
+}
+
+// Fixed size is min == max == the current size (plan 3.5). A tiling WM may ignore
+// it, as it may ignore anything; nothing is reported, as on Windows.
+export function resizable(Window* w, bool on) -> void {
+    if (!_glk_is_x11(w) || _glk_xdead) { return; }
+    w.input.fixed = !on;
+    _glk_apply_size_hints(w);
+    XFlush(_glk_xdpy);
+}
+
+// --- placement (plan 3.6) ----------------------------------------------------
+
 export function placement(Window* w) -> Placement {
     Placement p;
+    if (!_glk_is_x11(w) || _glk_xdead) { return p; }
+    X11State* st = w.input;
+    if (!w.mapped || st.maximized) {
+        if (!st.haveNormal) { return p; }
+        p.ok = true;
+        p.x = st.normX;
+        p.y = st.normY;
+        p.w = st.normW;
+        p.h = st.normH;
+        p.maximized = w.mapped ? st.maximized : w.showMaximized;
+        return p;
+    }
+    // XGetWindowAttributes' x/y are relative to the PARENT, which a WM's frame is,
+    // so the root position comes from a translation.
+    i32 x = 0;
+    i32 y = 0;
+    u64 child = 0;
+    if (XTranslateCoordinates(_glk_xdpy, w.xwin, _glk_xroot, 0, 0, &x, &y, &child) == 0) { return p; }
+    st.haveNormal = true;
+    st.normX = x;
+    st.normY = y;
+    st.normW = w.width;
+    st.normH = w.height;
+    p.ok = true;
+    p.x = x;
+    p.y = y;
+    p.w = w.width;
+    p.h = w.height;
+    p.maximized = false;
     return p;
 }
-export function set_placement(Window* w, Placement p) -> bool { return false; }
-// `false` is the answer, not a placeholder: no window manager here has been told
-// anything about the caption, so the theme did NOT reach the frame. An X11 window
-// would answer through the freedesktop equivalent, _GTK_FRAME_EXTENTS and the WM's
-// own decoration, and a WM that ignores the hint is the same "asked, refused"
-// outcome the Windows arm reports.
+
+function _glk_send_net_state(Window* w, bool add, u64 a1, u64 a2) -> void {
+    u64<24> ev;
+    memset(begin(ev), 0, 192);
+    u8* raw = begin(ev);
+    XClientMessageEvent* m = raw;
+    m.type = _ClientMessage;
+    m.window = w.xwin;
+    m.message_type = _glk_A_NET_WM_STATE;
+    m.format = 32;
+    m.data[0] = add ? 1 : 0;
+    m.data[1] = i64(a1);
+    m.data[2] = i64(a2);
+    m.data[3] = 1;   // source: an application
+    XSendEvent(_glk_xdpy, _glk_xroot, 0, _SubstructureNotifyMask | _SubstructureRedirectMask, raw);
+}
+
+export function set_placement(Window* w, Placement p) -> bool {
+    if (!_glk_is_x11(w) || _glk_xdead || p.w <= 0 || p.h <= 0) { return false; }
+    X11State* st = w.input;
+    st.haveNormal = true;
+    st.normX = p.x;
+    st.normY = p.y;
+    st.normW = p.w;
+    st.normH = p.h;
+    XSizeHints h;
+    h.flags = _USPosition | _USSize;
+    h.x = p.x;
+    h.y = p.y;
+    h.width = p.w;
+    h.height = p.h;
+    if (st.fixed) {
+        h.flags = h.flags | _PMinSize | _PMaxSize;
+        h.min_width = p.w;
+        h.min_height = p.h;
+        h.max_width = p.w;
+        h.max_height = p.h;
+    } else if (st.minW > 0 || st.minH > 0) {
+        h.flags = h.flags | _PMinSize;
+        h.min_width = st.minW;
+        h.min_height = st.minH;
+    }
+    XSetWMNormalHints(_glk_xdpy, w.xwin, &h);
+    XMoveResizeWindow(_glk_xdpy, w.xwin, p.x, p.y, p.w, p.h);
+    if (w.mapped) {
+        if (_glk_net_supported(_glk_A_NET_WM_STATE)) {
+            _glk_send_net_state(w, p.maximized, _glk_A_NET_WM_STATE_MAXIMIZED_VERT,
+                                _glk_A_NET_WM_STATE_MAXIMIZED_HORZ);
+        }
+    } else {
+        w.showMaximized = p.maximized;
+    }
+    XFlush(_glk_xdpy);
+    return true;
+}
+
+// X11 has no standard for frame colours (plan 3.6): `false` is the answer, the same
+// "asked, refused" a Windows build below 22000 reports. Hyprland draws no title bar
+// for X clients at all.
 export function set_caption_style(Window* w, CaptionStyle s) -> bool { return false; }
-// THE HANDLER TABLE IS SHAPED BY WIN32 and mirrored here anyway, because the
-// contract this block keeps is "the consumer compiles unchanged". `false` is
-// again the answer rather than a placeholder: there is no procedure to install
-// into, so nothing was installed, and an app that checks gets told.
-//
-// An X11 arm cannot reuse the mechanism by renaming it. An X11 event is a
-// tagged union delivered by XNextEvent, not a (message, wParam, lParam) triple
-// dispatched by the system, so the equivalent is a table over event TYPES with a
-// different payload -- a sibling of this, not this.
+
+// THE APP MESSAGE TABLE STAYS REFUSED (plan D8): no app uses it, and an X11 event is
+// not a (message, wParam, lParam) triple. `false` tells an app that checks.
 export function handler_reserved(u32 msg) -> bool { return true; }
 export function add_handler(Window* w, u32 msg, MsgHandler h) -> bool { return false; }
 export function remove_handler(Window* w, u32 msg) -> bool { return false; }
 export function has_handler(Window* w, u32 msg) -> bool { return false; }
 export function refresh_frame(Window* w) -> void { }
-// A HEADLESS SURFACE IS ALWAYS FOCUSED once open: it is the only surface there is,
-// and the only input that exists -- what the app injects itself -- goes to it. Fixed
-// by construction, which is what a golden capture waits on focus FOR: a picture that
-// does not depend on which window won the OS's focus race. A real X11 window maps
-// these to XSetInputFocus plus a _NET_ACTIVE_WINDOW message, which can be refused.
-export function focused(Window* w) -> bool { return w.ready; }
-export function take_focus(Window* w) -> bool { return w.ready; }
-export function request_attention(Window* w) -> void { }
-export function handle(Window* w) -> Hwnd { return Hwnd(); }
-// An X11 window answers these from XQueryPointer, which returns the child window under the
-// pointer and its coordinates in one round trip -- the same question, one call
-// instead of three. `is_kit_window` stays the kit's to answer either way: only the
-// kit knows which windows are its own.
-export function window_at(i32 sx, i32 sy) -> Hwnd { return Hwnd(); }
-export function is_kit_window(Hwnd h) -> bool { return false; }
-export function cursor_over_any(Window* w) -> bool { return false; }
-export function cursor_over(Window* w) -> bool { return false; }
-export function cursor_client_x(Window* w) -> i32 { return 0; }
-export function cursor_client_y(Window* w) -> i32 { return 0; }
-// No clipboard reaches a headless surface: unreachable, never refused.
-export function clipboard_read(Window* w, string* out) -> bool { return false; }
-export function clipboard_write(Window* w, string text) -> ClipWrite {
-    return ClipWrite::unreachable;
-}
-export function clipboard(Window* w) -> string { return string(""); }
-export function set_clipboard(Window* w, string text) -> bool { return false; }
-export function clipboard_available(Window* w) -> bool { return false; }
-export function frame_time(Window* w) -> float { return float(0.0); }
-export function set_target_fps(Window* w, int fps) -> void { }
-export function pace(Window* w) -> void { }
-export function set_exit_key(Window* w, int vk) -> void { }
 
-// The input readers exist here too, answering "nothing happened", so a consumer
-// compiles on Linux and fails at open rather than at every call site.
-export function key_down(Window* w, int vk) -> bool { return false; }
-export function next_key(Window* w) -> int { return 0; }
-export function next_char(Window* w) -> int { return 0; }
-export function mouse_x(Window* w) -> int { return 0; }
-export function mouse_y(Window* w) -> int { return 0; }
-export function mouse_down(Window* w, int button) -> bool { return false; }
-export function took_press(Window* w, int button) -> bool { return false; }
-export function took_release(Window* w, int button) -> bool { return false; }
-export function take_wheel(Window* w) -> float { return float(0.0); }
-export function take_wheel_x(Window* w) -> float { return float(0.0); }
-export function took_resize(Window* w) -> bool { return false; }
+// --- focus and attention -----------------------------------------------------
+
+// A HEADLESS SURFACE IS ALWAYS FOCUSED once open: it is the only surface there is,
+// and a golden capture waits on focus for exactly that determinism.
+//
+// An X11 window: _NET_WM_STATE_FOCUSED where the WM advertises it and has set the
+// state at least once (EWMH prefers it), the FocusIn/FocusOut flag otherwise.
+export function focused(Window* w) -> bool {
+    if (!_glk_is_x11(w)) { return w.ready; }
+    if (_glk_xdead) { return false; }
+    X11State* st = w.input;
+    if (st.netStateSeen && _glk_net_supported(_glk_A_NET_WM_STATE_FOCUSED)) {
+        return st.netFocused || st.focusFlag;
+    }
+    return st.focusFlag;
+}
+
+// Ask to become the active window: _NET_ACTIVE_WINDOW where advertised, the direct
+// XSetInputFocus otherwise. The answer is RE-READ after a short bounded wait, as
+// Windows re-reads, because a WM may refuse (Hyprland honours it only under
+// misc:focus_on_activate) and a refusal is a normal answer.
+export function take_focus(Window* w) -> bool {
+    if (!_glk_is_x11(w)) { return w.ready; }
+    if (_glk_xdead || !w.mapped) { return false; }
+    if (focused(w)) { return true; }
+    if (_glk_net_supported(_glk_A_NET_ACTIVE_WINDOW)) {
+        u64<24> ev;
+        memset(begin(ev), 0, 192);
+        u8* raw = begin(ev);
+        XClientMessageEvent* m = raw;
+        m.type = _ClientMessage;
+        m.window = w.xwin;
+        m.message_type = _glk_A_NET_ACTIVE_WINDOW;
+        m.format = 32;
+        m.data[0] = 1;
+        m.data[1] = i64(_glk_xtime);
+        XSendEvent(_glk_xdpy, _glk_xroot, 0, _SubstructureNotifyMask | _SubstructureRedirectMask, raw);
+    } else {
+        XSetInputFocus(_glk_xdpy, w.xwin, _RevertToParent, _glk_xtime);
+    }
+    XFlush(_glk_xdpy);
+    for 0..25 : attempt {
+        _glk_pump();
+        if (focused(w)) { return true; }
+        sleep_ms(8);
+    }
+    return focused(w);
+}
+
+// The ICCCM urgency hint, cleared on the next FocusIn; plus
+// _NET_WM_STATE_DEMANDS_ATTENTION only where advertised (Hyprland does not).
+// Nothing when already in front, as on Windows.
+export function request_attention(Window* w) -> void {
+    if (!_glk_is_x11(w) || _glk_xdead || focused(w)) { return; }
+    w.input.urgent = true;
+    XWMHints h;
+    h.flags = _InputHint | _StateHint | _XUrgencyHint;
+    h.input = 1;
+    h.initial_state = 1;
+    XSetWMHints(_glk_xdpy, w.xwin, &h);
+    if (w.mapped && _glk_net_supported(_glk_A_NET_WM_STATE_DEMANDS_ATTENTION)) {
+        _glk_send_net_state(w, true, _glk_A_NET_WM_STATE_DEMANDS_ATTENTION, 0);
+    }
+    XFlush(_glk_xdpy);
+}
+
+export function handle(Window* w) -> Hwnd {
+    Hwnd h;
+    h.v = w.xwin;
+    return h;
+}
+
+// --- where the pointer is, across windows (plan 3.4) -------------------------
+//
+// XQueryPointer answers the pointer's root position and the live button and modifier
+// mask in one round trip. UNDER XWAYLAND an X client sees the pointer only while it is
+// over an X window, so over a Wayland window these report the last X-visible state.
+
+// The kit window at a SCREEN point, else the top-level there, else none. Descends
+// from the root's child (often a WM frame) until it meets a kit window.
+export function window_at(i32 sx, i32 sy) -> Hwnd {
+    Hwnd none;
+    if (_glk_xdpy ==@ null || _glk_xdead) { return none; }
+    i32 dx = 0;
+    i32 dy = 0;
+    u64 child = 0;
+    if (XTranslateCoordinates(_glk_xdpy, _glk_xroot, _glk_xroot, sx, sy, &dx, &dy, &child) == 0) {
+        return none;
+    }
+    Hwnd top;
+    top.v = child;
+    u64 cur = child;
+    for 0..16 : depth {
+        if (cur == 0) { break; }
+        if (_glk_xstate_for(cur) !=@ null) {
+            Hwnd mine;
+            mine.v = cur;
+            return mine;
+        }
+        u64 next = 0;
+        if (XTranslateCoordinates(_glk_xdpy, _glk_xroot, cur, sx, sy, &dx, &dy, &next) == 0) { break; }
+        cur = next;
+    }
+    return top;
+}
+
+export function is_kit_window(Hwnd h) -> bool {
+    return _glk_xstate_for(h.v) !=@ null;
+}
+
+function _glk_pointer(i32* rx, i32* ry, u32* mask) -> bool {
+    if (_glk_xdpy ==@ null || _glk_xdead) { return false; }
+    u64 r = 0;
+    u64 c = 0;
+    i32 wx = 0;
+    i32 wy = 0;
+    return XQueryPointer(_glk_xdpy, _glk_xroot, &r, &c, rx, ry, &wx, &wy, mask) != 0;
+}
+
+export function cursor_over_any(Window* w) -> bool {
+    i32 x = 0;
+    i32 y = 0;
+    u32 m = 0;
+    if (!_glk_pointer(&x, &y, &m)) { return false; }
+    return is_kit_window(window_at(x, y));
+}
+
+export function cursor_over(Window* w) -> bool {
+    if (!_glk_is_x11(w)) { return false; }
+    i32 x = 0;
+    i32 y = 0;
+    u32 m = 0;
+    if (!_glk_pointer(&x, &y, &m)) { return false; }
+    return window_at(x, y).v == w.xwin;
+}
+
+function _glk_cursor_client(Window* w, i32* cx, i32* cy) -> void {
+    *cx = 0;
+    *cy = 0;
+    if (!_glk_is_x11(w) || _glk_xdead) { return; }
+    u64 r = 0;
+    u64 c = 0;
+    i32 rx = 0;
+    i32 ry = 0;
+    u32 m = 0;
+    XQueryPointer(_glk_xdpy, w.xwin, &r, &c, &rx, &ry, cx, cy, &m);
+}
+
+export function cursor_client_x(Window* w) -> i32 {
+    i32 x = 0;
+    i32 y = 0;
+    _glk_cursor_client(w, &x, &y);
+    return x;
+}
+
+export function cursor_client_y(Window* w) -> i32 {
+    i32 x = 0;
+    i32 y = 0;
+    _glk_cursor_client(w, &x, &y);
+    return y;
+}
+
+// THE LIVE MODIFIERS, as of now, for ui_gl's `gl_mods` (which the Windows arm
+// answers with GetAsyncKeyState). Bits match ui's MOD_* (SHIFT 1, ALT 2, CTRL 4,
+// SUPER 8) so the caller passes them through. 0 headless and with no display.
+export const int KMOD_SHIFT = 1;
+export const int KMOD_ALT = 2;
+export const int KMOD_CTRL = 4;
+export const int KMOD_SUPER = 8;
+
+export function held_mods() -> int {
+    if (_glk_mode != _GLK_MODE_X11) { return 0; }
+    i32 x = 0;
+    i32 y = 0;
+    u32 m = 0;
+    if (!_glk_pointer(&x, &y, &m)) { return 0; }
+    int r = 0;
+    if ((m & _ShiftMask) != 0) { r = r | KMOD_SHIFT; }
+    if ((m & _ControlMask) != 0) { r = r | KMOD_CTRL; }
+    if ((m & _glk_xaltMask) != 0) { r = r | KMOD_ALT; }
+    if ((m & _glk_xsuperMask) != 0) { r = r | KMOD_SUPER; }
+    return r;
+}
+
+// Is mouse button `button` (kit numbering: 0 left, 1 right, 2 middle) UP as of now?
+// For ui_gl's `gl_drag_button_released`. `false` when it cannot be asked, which is
+// that function's own "cannot tell" answer.
+export function button_up_now(int button) -> bool {
+    if (_glk_mode != _GLK_MODE_X11) { return false; }
+    i32 x = 0;
+    i32 y = 0;
+    u32 m = 0;
+    if (!_glk_pointer(&x, &y, &m)) { return false; }
+    u32 bit = 0;
+    if (button == 0) { bit = _Button1Mask; }
+    else if (button == 1) { bit = _Button3Mask; }
+    else if (button == 2) { bit = _Button2Mask; }
+    else { return false; }
+    return (m & bit) == 0;
+}
+
+// NumLock, for ui_gl's `gl_numlock`, on the kit's own connection (plan D5): 1 on,
+// 0 off, -1 when there is no X display to ask.
+export function num_lock() -> int {
+    if (_glk_mode != _GLK_MODE_X11 || _glk_xdpy ==@ null || _glk_xdead) { return -1; }
+    u32 state = 0;
+    if (XkbGetIndicatorState(_glk_xdpy, _XkbUseCoreKbd, &state) != 0) { return -1; }
+    return (state & _XkbNumLockIndicator) != 0 ? 1 : 0;
+}
+
+// --- scale (plan 3.5, Q5) ------------------------------------------------------
+//
+// HOW MANY PIXELS A UI "PIXEL" SHOULD BE on this screen: 2.0 on a 2x screen, 1.0 on
+// an ordinary one. The kit draws in real pixels and scales nothing itself; a caller
+// multiplies its sizes by this (ui_gl does: fonts, window and minimum sizes).
+//
+// BEFORE A WINDOW EXISTS, so the first window can open at the right size: this opens
+// the X display if `open` has not yet (it stays open for the process, as `open` would
+// keep it). 1.0 headless, so the goldens do not move, and 1.0 when there is no display
+// to ask, where `open` will report why.
+export function display_scale() -> double {
+    if (_glk_mode == _GLK_MODE_HEADLESS || _glk_headless_requested()) { return 1.0; }
+    string err;
+    if (!_glk_x_display(&err) || _glk_xdead) { return 1.0; }
+    return _glk_xscale;
+}
+
+// The scale for `w`, which follows an xrdb change once a `poll` has seen it. One
+// value for every X window: Xft.dpi is per screen, not per monitor.
+export function scale(Window* w) -> double {
+    if (!_glk_is_x11(w)) { return 1.0; }
+    return _glk_xscale;
+}
+
+// --- clipboard: ICCCM selections (plan 3.7) ----------------------------------
+//
+// The copying client keeps the data and serves it; `_glk_clipWin` is the one owner
+// for every kit window, so a copy survives closing the window it came from (and dies
+// with the process, unless a clipboard manager took it -- plan Q8).
+
+
+// Above this, a reply goes INCR. A quarter of the largest request, in bytes.
+function _glk_incr_threshold() -> size_t {
+    i64 units = XExtendedMaxRequestSize(_glk_xdpy);
+    if (units <= 0) { units = XMaxRequestSize(_glk_xdpy); }
+    // `units` is in 4-byte words; a quarter of the bytes is `units` bytes.
+    return units;
+}
+
+function _glk_latin1(string utf8) -> string {
+    string out;
+    size_t n = len(utf8);
+    size_t i = 0;
+    while (i < n) {
+        int b = u8(utf8[i]);
+        if (b < 0x80) { push_back(&out, char(b)); ++i; continue; }
+        if (b >= 0xc2 && b <= 0xc3 && i + 1 < n) {
+            int c = u8(utf8[i + 1]);
+            push_back(&out, char(((b & 0x1f) << 6) | (c & 0x3f)));
+            i += 2;
+            continue;
+        }
+        push_back(&out, '?');
+        ++i;
+        while (i < n && (u8(utf8[i]) & 0xc0) == 0x80) { ++i; }
+    }
+    return out;
+}
+
+function _glk_from_latin1(u8* p, size_t n) -> string {
+    string out;
+    for 0..n : i {
+        int b = p[i];
+        if (b < 0x80) { push_back(&out, char(b)); }
+        else {
+            push_back(&out, char(0xc0 | (b >> 6)));
+            push_back(&out, char(0x80 | (b & 0x3f)));
+        }
+    }
+    return out;
+}
+
+function _glk_reply(XSelectionRequestEvent* r, u64 property) -> void {
+    u64<24> ev;
+    memset(begin(ev), 0, 192);
+    u8* raw = begin(ev);
+    XSelectionEvent* n = raw;
+    n.type = _SelectionNotify;
+    n.requestor = r.requestor;
+    n.selection = r.selection;
+    n.target = r.target;
+    n.property = property;
+    n.time = r.time;
+    // An empty mask delivers to the window's creator, which is the requestor.
+    XSendEvent(_glk_xdpy, r.requestor, 0, 0, raw);
+}
+
+function _glk_serve_request(u8* raw) -> void {
+    XSelectionRequestEvent* r = raw;
+    // An obsolete client may name no property; ICCCM says use the target's name.
+    u64 prop = r.property == 0 ? r.target : r.property;
+    if (r.selection != _glk_A_CLIPBOARD || !_glk_clipOwned) { _glk_reply(r, 0); return; }
+    if (r.target == _glk_A_TARGETS) {
+        u64<5> t = [_glk_A_TARGETS, _glk_A_UTF8_STRING, _glk_A_TEXT_PLAIN_UTF8, _XA_STRING, _glk_A_TEXT];
+        XChangeProperty(_glk_xdpy, r.requestor, prop, _XA_ATOM, 32, _PropModeReplace, begin(t), 5);
+        _glk_reply(r, prop);
+        return;
+    }
+    string bytes;
+    u64 type = 0;
+    if (r.target == _glk_A_UTF8_STRING || r.target == _glk_A_TEXT || r.target == _glk_A_TEXT_PLAIN_UTF8) {
+        bytes = _glk_clipText;
+        type = r.target == _glk_A_TEXT ? _glk_A_UTF8_STRING : r.target;
+    } else if (r.target == _XA_STRING) {
+        bytes = _glk_latin1(_glk_clipText);
+        type = _XA_STRING;
+    } else {
+        _glk_reply(r, 0);
+        return;
+    }
+    if (len(bytes) > _glk_incr_threshold()) {
+        // INCR: announce the size, then send chunks as the requestor deletes.
+        i64 total = i64(len(bytes));
+        XSelectInput(_glk_xdpy, r.requestor, _PropertyChangeMask);
+        XChangeProperty(_glk_xdpy, r.requestor, prop, _glk_A_INCR, 32, _PropModeReplace, &total, 1);
+        _GlkIncrOut t;
+        t.requestor = r.requestor;
+        t.property = prop;
+        t.type = type;
+        t.bytes = bytes;
+        t.offset = 0;
+        t.done = false;
+        push(_glk_incrOut, t);
+        _glk_reply(r, prop);
+        return;
+    }
+    XChangeProperty(_glk_xdpy, r.requestor, prop, type, 8, _PropModeReplace, data(bytes), i32(len(bytes)));
+    _glk_reply(r, prop);
+}
+
+// The requestor deleted the property: the next chunk, or the empty one that ends it.
+function _glk_incr_step(XPropertyEvent* p) -> bool {
+    for 0..len(_glk_incrOut) : i {
+        _GlkIncrOut* t = &_glk_incrOut[i];
+        if (t.requestor != p.window || t.property != p.atom) { continue; }
+        if (p.state != _PropertyDelete) { return true; }
+        size_t chunk = _glk_incr_threshold();
+        size_t left = len(t.bytes) - t.offset;
+        size_t n = left < chunk ? left : chunk;
+        char* base = data(t.bytes);
+        XChangeProperty(_glk_xdpy, t.requestor, t.property, t.type, 8, _PropModeReplace,
+                        base +@ t.offset, i32(n));
+        t.offset += n;
+        if (n == 0) {
+            XSelectInput(_glk_xdpy, t.requestor, 0);
+            erase(_glk_incrOut, i);
+        }
+        XFlush(_glk_xdpy);
+        return true;
+    }
+    return false;
+}
+
+// Events for the clipboard window, and PropertyNotify on a requestor we are feeding.
+// True when the event was the clipboard's.
+function _glk_clip_event(i32 type, u8* raw) -> bool {
+    if (_glk_clipWin == 0) { return false; }
+    if (type == _PropertyNotify && len(_glk_incrOut) > 0) {
+        XPropertyEvent* p = raw;
+        if (p.window != _glk_clipWin && _glk_incr_step(p)) { return true; }
+    }
+    XAnyEvent* any = raw;
+    if (any.window != _glk_clipWin) { return false; }
+    if (type == _SelectionRequest) { _glk_serve_request(raw); }
+    else if (type == _SelectionClear) {
+        _glk_clipOwned = false;
+        _glk_clipText = "";
+    }
+    return true;
+}
+
+// A clipboard exists wherever an X display does; X11 has no "denied" state, so an
+// empty clipboard is reachable (plan 3.7).
+export function clipboard_available(Window* w) -> bool {
+    return _glk_mode == _GLK_MODE_X11 && _glk_xdpy !=@ null && !_glk_xdead;
+}
+
+export function clipboard_write(Window* w, string text) -> ClipWrite {
+    if (!clipboard_available(w)) { return ClipWrite::unreachable; }
+    _glk_clipText = text;
+    XSetSelectionOwner(_glk_xdpy, _glk_A_CLIPBOARD, _glk_clipWin, _glk_xtime);
+    _glk_clipOwned = XGetSelectionOwner(_glk_xdpy, _glk_A_CLIPBOARD) == _glk_clipWin;
+    return _glk_clipOwned ? ClipWrite::ok : ClipWrite::refused;
+}
+
+export function set_clipboard(Window* w, string text) -> bool {
+    return clipboard_write(w, text).tag == ClipWrite::ok;
+}
+
+// Wait, bounded, for one event of `type` on `win`, without touching any other queued
+// event (XCheckTypedWindowEvent leaves them in place, so the wait loses no input).
+function _glk_wait_event(u64 win, i32 type, u8* raw, int timeoutMs) -> bool {
+    u64 t0 = timer_start();
+    PollFd pfd;
+    pfd.fd = XConnectionNumber(_glk_xdpy);
+    pfd.events = _POLLIN;
+    while (!_glk_xdead) {
+        if (XCheckTypedWindowEvent(_glk_xdpy, win, type, raw) != 0) { return true; }
+        double leftMs = double(timeoutMs) - timer_elapsed_us(t0) / 1000.0;
+        if (leftMs <= 0.0) { return false; }
+        pfd.revents = 0;
+        poll(&pfd, 1, i32(leftMs) + 1);
+        // Read what arrived into Xlib's queue without dispatching any of it.
+        XPending(_glk_xdpy);
+    }
+    return false;
+}
+
+// One SelectionNotify for `target`. Answers 1 data, 0 refused (property None), -1 timeout.
+function _glk_convert(u64 target, string* out) -> int {
+    XConvertSelection(_glk_xdpy, _glk_A_CLIPBOARD, target, _glk_A_GLK_CLIP, _glk_clipWin, _glk_xtime);
+    // XSync, not XFlush: a flush-only wait races the server (plan 3.7).
+    XSync(_glk_xdpy, 0);
+    u64<24> ev;
+    if (!_glk_wait_event(_glk_clipWin, _SelectionNotify, begin(ev), 500)) { return -1; }
+    u8* raw = begin(ev);
+    XSelectionEvent* n = raw;
+    if (n.property == 0) { return 0; }
+    u64 type = 0;
+    i32 fmt = 0;
+    u64 count = 0;
+    u64 after = 0;
+    u8* bytes = null;
+    // Deleting while reading is what starts an INCR transfer.
+    XGetWindowProperty(_glk_xdpy, _glk_clipWin, _glk_A_GLK_CLIP, 0, 0x7fffffff, 1, 0,
+                       &type, &fmt, &count, &after, &bytes);
+    if (type == _glk_A_INCR) {
+        if (bytes !=@ null) { XFree(bytes); }
+        string acc;
+        while (true) {
+            u64<24> pe;
+            bool got = false;
+            // Wait for the NEW value, skipping our own delete's notification.
+            for 0..64 : skip {
+                if (!_glk_wait_event(_glk_clipWin, _PropertyNotify, begin(pe), 500)) { break; }
+                u8* praw = begin(pe);
+                XPropertyEvent* p = praw;
+                if (p.atom == _glk_A_GLK_CLIP && p.state == _PropertyNewValue) { got = true; break; }
+            }
+            if (!got) { return -1; }
+            u8* chunk = null;
+            u64 ctype = 0;
+            i32 cfmt = 0;
+            u64 cn = 0;
+            u64 cafter = 0;
+            XGetWindowProperty(_glk_xdpy, _glk_clipWin, _glk_A_GLK_CLIP, 0, 0x7fffffff, 1, 0,
+                               &ctype, &cfmt, &cn, &cafter, &chunk);
+            if (chunk ==@ null || cn == 0) {
+                if (chunk !=@ null) { XFree(chunk); }
+                break;
+            }
+            for 0..cn : i { push_back(&acc, char(chunk[i])); }
+            XFree(chunk);
+        }
+        *out = target == _XA_STRING ? _glk_from_latin1(data(acc), len(acc)) : acc;
+        return 1;
+    }
+    if (bytes ==@ null) { *out = ""; return 1; }
+    if (target == _XA_STRING) {
+        *out = _glk_from_latin1(bytes, count);
+    } else {
+        string s;
+        for 0..count : i { push_back(&s, char(bytes[i])); }
+        *out = s;
+    }
+    XFree(bytes);
+    return 1;
+}
+
+// ACCESS separated from CONTENT, as on Windows: false = could not reach it (an owner
+// that never answered); true with "" = genuinely empty (no owner, or no text).
+export function clipboard_read(Window* w, string* out) -> bool {
+    *out = "";
+    if (!clipboard_available(w)) { return false; }
+    if (_glk_clipOwned) { *out = _glk_clipText; return true; }
+    if (XGetSelectionOwner(_glk_xdpy, _glk_A_CLIPBOARD) == 0) { return true; }
+    int r = _glk_convert(_glk_A_UTF8_STRING, out);
+    if (r == 0) { r = _glk_convert(_XA_STRING, out); }
+    if (r < 0) { return false; }
+    return true;
+}
+
+export function clipboard(Window* w) -> string {
+    string out;
+    clipboard_read(w, &out);
+    return out;
+}
+
+// --- pacing ------------------------------------------------------------------
+//
+// The Windows arm's, for an X11 window. Headless keeps the old answers: no clock and
+// no pacing, so a golden run is not timed by the machine it runs on.
+
+export function frame_time(Window* w) -> float {
+    if (!_glk_is_x11(w)) { return 0.0; }
+    if (!w.frameTimerStarted) {
+        w.frameTimer = timer_start();
+        w.frameTimerStarted = true;
+        return 0.0;
+    }
+    double us = timer_elapsed_us(w.frameTimer);
+    w.frameTimer = timer_start();
+    return float(us / 1000000.0);
+}
+
+export function set_target_fps(Window* w, int fps) -> void {
+    w.targetFps = fps;
+    w.pacing = false;
+}
+
+export function pace(Window* w) -> void {
+    if (!_glk_is_x11(w) || w.targetFps <= 0) { return; }
+    double budgetUs = 1000000.0 / double(w.targetFps);
+    if (w.pacing) {
+        double spentUs = timer_elapsed_us(w.paceTimer);
+        double leftUs = budgetUs - spentUs;
+        if (leftUs > 1000.0) { sleep_ms(int(leftUs / 1000.0)); }
+    }
+    w.paceTimer = timer_start();
+    w.pacing = true;
+}
+
+// Takes a KIT key code; 0 disables. Stored as a kit key: the pump translates every
+// keystroke to one anyway.
+export function set_exit_key(Window* w, int key) -> void {
+    if (!_glk_is_x11(w)) { return; }
+    w.input.exitKey = key;
+}
+
+// --- input readers -----------------------------------------------------------
+//
+// The Windows arm's contract. Headless answers "nothing happened" to all of them.
+
+export function key_down(Window* w, int key) -> bool {
+    if (!_glk_is_x11(w) || key <= 0 || key >= _GLK_KEY_COUNT) { return false; }
+    if (!w.focused()) { return false; }
+    return w.input.keyDown[key];
+}
+
+export function next_key(Window* w) -> int {
+    if (!_glk_is_x11(w) || len(w.input.keyQueue) == 0) { return 0; }
+    int key = w.input.keyQueue[0];
+    erase(w.input.keyQueue, 0);
+    return key;
+}
+
+export function next_char(Window* w) -> int {
+    if (!_glk_is_x11(w) || len(w.input.charQueue) == 0) { return 0; }
+    int cp = w.input.charQueue[0];
+    erase(w.input.charQueue, 0);
+    return cp;
+}
+
+export function mouse_x(Window* w) -> int { return _glk_is_x11(w) ? w.input.mouseX : 0; }
+export function mouse_y(Window* w) -> int { return _glk_is_x11(w) ? w.input.mouseY : 0; }
+
+export function mouse_down(Window* w, int button) -> bool {
+    if (!_glk_is_x11(w) || button < 0 || button >= 8) { return false; }
+    return w.input.mouseDown[button];
+}
+
+export function took_press(Window* w, int button) -> bool {
+    if (!_glk_is_x11(w) || button < 0 || button >= 8) { return false; }
+    if (!w.input.mousePressed[button]) { return false; }
+    w.input.mousePressed[button] = false;
+    return true;
+}
+
+export function took_release(Window* w, int button) -> bool {
+    if (!_glk_is_x11(w) || button < 0 || button >= 8) { return false; }
+    if (!w.input.mouseReleased[button]) { return false; }
+    w.input.mouseReleased[button] = false;
+    return true;
+}
+
+export function take_wheel(Window* w) -> float {
+    if (!_glk_is_x11(w)) { return 0.0; }
+    float v = w.input.wheel;
+    w.input.wheel = 0.0;
+    return v;
+}
+
+export function take_wheel_x(Window* w) -> float {
+    if (!_glk_is_x11(w)) { return 0.0; }
+    float v = w.input.wheelX;
+    w.input.wheelX = 0.0;
+    return v;
+}
 
 #endif
 

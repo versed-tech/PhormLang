@@ -101,6 +101,10 @@ export const int GL_RENDERBUFFER = 0x8D41;
 export const int GL_COLOR_ATTACHMENT0 = 0x8CE0;
 export const int GL_DEPTH_ATTACHMENT = 0x8D00;
 export const int GL_DEPTH_COMPONENT24 = 0x81A6;
+export const int GL_READ_FRAMEBUFFER = 0x8CA8;
+export const int GL_DRAW_FRAMEBUFFER = 0x8CA9;
+export const int GL_DEPTH24_STENCIL8 = 0x88F0;
+export const int GL_DEPTH_STENCIL_ATTACHMENT = 0x821A;
 export const int GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
 export const int GL_NO_ERROR = 0;
 export const int GL_VENDOR = 0x1F00;
@@ -116,6 +120,8 @@ export const int GL_SHADING_LANGUAGE_VERSION = 0x8B8C;
 // ---- buffers ----
 // ---- shaders ----
 // ---- framebuffers (render textures) ----
+// The X11 window draws into its own framebuffer and blits it to the window at swap:
+// Mesa resizes a window surface only at the next swap, an FBO the moment it is asked.
 // ---- strings and errors ----
 // ================= frame and state =================
 export using PFNGLCLEARPROC = function_ptr(GLbitfield) -> void;
@@ -202,6 +208,7 @@ export using PFNGLBINDRENDERBUFFERPROC = function_ptr(GLenum, GLuint) -> void;
 export using PFNGLRENDERBUFFERSTORAGEPROC = function_ptr(GLenum, GLenum, GLsizei, GLsizei) -> void;
 export using PFNGLFRAMEBUFFERRENDERBUFFERPROC = function_ptr(GLenum, GLenum, GLenum, GLuint) -> void;
 export using PFNGLDELETERENDERBUFFERSPROC = function_ptr(GLsizei, GLuint*) -> void;
+export using PFNGLBLITFRAMEBUFFERPROC = function_ptr(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) -> void;
 
 // ================= the pointers =================
 export PFNGLCLEARPROC glClear = null;
@@ -275,4 +282,5 @@ export PFNGLBINDRENDERBUFFERPROC glBindRenderbuffer = null;
 export PFNGLRENDERBUFFERSTORAGEPROC glRenderbufferStorage = null;
 export PFNGLFRAMEBUFFERRENDERBUFFERPROC glFramebufferRenderbuffer = null;
 export PFNGLDELETERENDERBUFFERSPROC glDeleteRenderbuffers = null;
+export PFNGLBLITFRAMEBUFFERPROC glBlitFramebuffer = null;
 

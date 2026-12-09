@@ -1,0 +1,505 @@
+// gl_kit's X11 arm, driven for real: windows, injected input, the clipboard.
+//
+// ONLY ON A PRIVATE X SERVER, named by GL_KIT_TEST_DISPLAY (for instance an Xvfb on
+// :99). NEVER the live desktop: the checks map windows and inject keystrokes and
+// clicks, which on a person's display would type into whatever they are doing. With
+// the variable unset the file reports SKIPPED; it does not fall back to $DISPLAY.
+//
+//     Xvfb :99 -screen 0 1280x800x24 -nolisten tcp &
+//     GL_KIT_TEST_DISPLAY=:99 __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
+//       LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe phorm scripts/selftests/gl_kit_x11_uitest.phorm
+//
+// Xvfb has no GPU and no window manager. The Mesa vendor file keeps NVIDIA's EGL from
+// being picked for a display it cannot drive; with no WM, focus is given directly
+// (XSetInputFocus) and windows sit where they are put. What a WM adds is checked by
+// hand (docs/plans/x11_window_backend, private repo, section 5.3).
+//
+// The driving is done from a SECOND connection, as another client would: XTest for
+// input (the real device path, so the input method and auto-repeat see it), plain
+// requests for resizing, closing and the clipboard's other side.
+// selftest-exclusive: the X server is shared state. The checks count the root's windows
+// and rewrite its RESOURCE_MANAGER, and the other X11 test does both too, so run in
+// parallel each sees the other's windows and dpi.
+
+import std;
+import os;
+import gl_kit;
+import image;
+import testkit;
+
+#if (PLATFORM != "Windows")
+
+#from "libX11.so.6" {
+    extern function XOpenDisplay(char* name) -> u8*;
+    extern function XCloseDisplay(u8* dpy) -> i32;
+    extern function XDefaultRootWindow(u8* dpy) -> u64;
+    extern function XKeysymToKeycode(u8* dpy, u64 keysym) -> u8;
+    extern function XResizeWindow(u8* dpy, u64 w, u32 width, u32 height) -> i32;
+    extern function XDestroyWindow(u8* dpy, u64 w) -> i32;
+    extern function XSendEvent(u8* dpy, u64 w, i32 propagate, i64 mask, u8* ev) -> i32;
+    extern function XInternAtom(u8* dpy, char* name, i32 onlyIfExists) -> u64;
+    extern function XSync(u8* dpy, i32 discard) -> i32;
+    extern function XFlush(u8* dpy) -> i32;
+    extern function XSetInputFocus(u8* dpy, u64 w, i32 revertTo, u64 time) -> i32;
+    extern function XCreateSimpleWindow(u8* dpy, u64 parent, i32 x, i32 y, u32 w, u32 h,
+                                        u32 border, u64 borderPixel, u64 background) -> u64;
+    extern function XSelectInput(u8* dpy, u64 w, i64 mask) -> i32;
+    extern function XConvertSelection(u8* dpy, u64 selection, u64 target, u64 prop,
+                                      u64 requestor, u64 time) -> i32;
+    extern function XSetSelectionOwner(u8* dpy, u64 selection, u64 owner, u64 time) -> i32;
+    extern function XCheckTypedWindowEvent(u8* dpy, u64 w, i32 type, u8* ev) -> i32;
+    extern function XGetWindowProperty(u8* dpy, u64 w, u64 prop, i64 offset, i64 length,
+                                       i32 del, u64 reqType, u64* actualType, i32* actualFormat,
+                                       u64* nitems, u64* bytesAfter, u8** prop) -> i32;
+    extern function XFree(u8* p) -> i32;
+    extern function XQueryTree(u8* dpy, u64 w, u64* root, u64* parent, u64** children,
+                               u32* n) -> i32;
+    // XGetImage's result is freed through a hook inside the XImage (XDestroyImage is a
+    // C macro), not worth binding for a few 1x1 reads; they are left to the process's end.
+    extern function XGetImage(u8* dpy, u64 d, i32 x, i32 y, u32 w, u32 h, u64 planes,
+                              i32 format) -> u8*;
+    extern function XGetPixel(u8* img, i32 x, i32 y) -> u64;
+    extern function XChangeProperty(u8* dpy, u64 w, u64 prop, u64 type, i32 format, i32 mode,
+                                    u8* data, i32 nelements) -> i32;
+    extern function XDeleteProperty(u8* dpy, u64 w, u64 prop) -> i32;
+}
+#from "libXtst.so.6" {
+    extern function XTestFakeKeyEvent(u8* dpy, u32 keycode, i32 isPress, u64 delay) -> i32;
+    extern function XTestFakeButtonEvent(u8* dpy, u32 button, i32 isPress, u64 delay) -> i32;
+    extern function XTestFakeMotionEvent(u8* dpy, i32 screen, i32 x, i32 y, u64 delay) -> i32;
+}
+
+u8* g_drv = null;   // the driving connection
+
+// Run the kit's pump for a while, so what the second connection sent has arrived and
+// been dispatched. Bounded and short: the server is local.
+function settle(Window* w) -> void {
+    XSync(g_drv, 0);
+    for 0..6 : i {
+        poll(w);
+        sleep_ms(5);
+    }
+}
+
+function key(Window* w, int keysym, bool press) -> void {
+    u8 kc = XKeysymToKeycode(g_drv, keysym);
+    XTestFakeKeyEvent(g_drv, kc, press ? 1 : 0, 0);
+    XFlush(g_drv);
+}
+
+function tap(Window* w, int keysym) -> void {
+    key(w, keysym, true);
+    key(w, keysym, false);
+    settle(w);
+}
+
+function button(Window* w, int b, bool press) -> void {
+    XTestFakeButtonEvent(g_drv, b, press ? 1 : 0, 0);
+    XFlush(g_drv);
+    settle(w);
+}
+
+function drain_keys(Window* w) -> void {
+    while (next_key(w) != 0) { }
+    while (next_char(w) != 0) { }
+}
+
+// The number of children of the root: what "no X resources left behind" is measured by.
+function root_children() -> int {
+    u64 r = 0;
+    u64 p = 0;
+    u64* kids = null;
+    u32 n = 0;
+    XQueryTree(g_drv, XDefaultRootWindow(g_drv), &r, &p, &kids, &n);
+    if (kids !=@ null) { XFree(kids); }
+    return int(n);
+}
+
+// THE OTHER SIDE OF THE CLIPBOARD, as another application would do it: convert, wait
+// for SelectionNotify, read, following INCR. The kit has to be pumped meanwhile,
+// because it serves requests from its own event loop.
+function foreign_read(Window* w, u64 requestor, string* out) -> bool {
+    u64 clip = XInternAtom(g_drv, "CLIPBOARD", 0);
+    u64 utf8 = XInternAtom(g_drv, "UTF8_STRING", 0);
+    u64 prop = XInternAtom(g_drv, "_TEST_CLIP", 0);
+    u64 incr = XInternAtom(g_drv, "INCR", 0);
+    XConvertSelection(g_drv, clip, utf8, prop, requestor, 0);
+    XFlush(g_drv);
+    u64<24> ev;
+    bool got = false;
+    for 0..400 : i {
+        poll(w);
+        if (XCheckTypedWindowEvent(g_drv, requestor, 31, begin(ev)) != 0) { got = true; break; }
+        sleep_ms(2);
+    }
+    if (!got) { return false; }
+    u8* raw = begin(ev);
+    XSelectionEvent* n = raw;
+    if (n.property == 0) { return false; }
+    u64 type = 0;
+    i32 fmt = 0;
+    u64 count = 0;
+    u64 after = 0;
+    u8* bytes = null;
+    XGetWindowProperty(g_drv, requestor, prop, 0, 0x7fffffff, 1, 0, &type, &fmt, &count,
+                       &after, &bytes);
+    string acc;
+    if (type != incr) {
+        for 0..count : i { push_back(&acc, char(bytes[i])); }
+        if (bytes !=@ null) { XFree(bytes); }
+        *out = acc;
+        return true;
+    }
+    if (bytes !=@ null) { XFree(bytes); }
+    // INCR: every NewValue is a chunk; the empty one ends it.
+    for 0..100000 : guard {
+        u64<24> pe;
+        bool chunk = false;
+        for 0..400 : i {
+            poll(w);
+            if (XCheckTypedWindowEvent(g_drv, requestor, 28, begin(pe)) != 0) {
+                u8* praw = begin(pe);
+                XPropertyEvent* p = praw;
+                if (p.atom == prop && p.state == 0) { chunk = true; break; }
+                continue;
+            }
+            sleep_ms(1);
+        }
+        if (!chunk) { return false; }
+        u8* c = null;
+        u64 ct = 0;
+        i32 cf = 0;
+        u64 cn = 0;
+        u64 ca = 0;
+        XGetWindowProperty(g_drv, requestor, prop, 0, 0x7fffffff, 1, 0, &ct, &cf, &cn, &ca, &c);
+        if (c ==@ null || cn == 0) {
+            if (c !=@ null) { XFree(c); }
+            break;
+        }
+        for 0..cn : i { push_back(&acc, char(c[i])); }
+        XFree(c);
+    }
+    *out = acc;
+    return true;
+}
+
+// WHAT XRDB DOES: replace the root's RESOURCE_MANAGER with `db`, or delete it when
+// empty. Only ever on the private test server.
+function set_resources(Window* w, string db) -> void {
+    u64 rm = XInternAtom(g_drv, "RESOURCE_MANAGER", 0);
+    if (len(db) == 0) {
+        XDeleteProperty(g_drv, XDefaultRootWindow(g_drv), rm);
+    } else {
+        XChangeProperty(g_drv, XDefaultRootWindow(g_drv), rm, 31, 8, 0, data(db), i32(len(db)));
+    }
+    settle(w);
+}
+
+function main() -> int {
+    char* target = getenv("GL_KIT_TEST_DISPLAY");
+    if (target ==@ null) {
+        print("gl_kit_x11: skipped, GL_KIT_TEST_DISPLAY is not set (a private X server; never the desktop)");
+        return 0;
+    }
+    setenv("DISPLAY", target);
+    g_drv =@ XOpenDisplay(target);
+    if (g_drv ==@ null) {
+        print(`gl_kit_x11: skipped, cannot open {target}`);
+        return 0;
+    }
+    int fails = 0;
+    int before = root_children();
+
+    // --- open, draw, close, three times: slot reuse, nothing left behind --------
+    for 0..3 : round {
+        GlResult<Window> r = open("x11 uitest", 320, 200);
+        if (r.tag == GlResult<Window>::error) {
+            fails += ok(`open round {round}: {r.error}`, false);
+            return fails;
+        }
+        Window w = move(r.ok);
+        poll(&w);
+        clear(0.0, 0.0, 1.0, 1.0);
+        draw_rect(&w, Rect(10, 10, 50, 50), Color(1.0, 0.0, 0.0, 1.0));
+        Color in = pixel(&w, 20, 20);
+        Color out = pixel(&w, 300, 190);
+        fails += ok(`round {round}: the rect is red`, in.r > 0.9 && in.b < 0.1);
+        fails += ok(`round {round}: the far corner is the clear colour`, out.b > 0.9 && out.r < 0.1);
+        swap(&w);
+        w.close();
+    }
+    XSync(g_drv, 0);
+    // PLUS ONE: the clipboard's own window, created with the display and kept for the
+    // life of the process so a copy outlives the window it was made in.
+    fails += eq_i("closing leaves no window behind but the clipboard's", root_children(), before + 1);
+
+    GlResult<Window> ra = open("x11 uitest A", 320, 200);
+    if (ra.tag == GlResult<Window>::error) { fails += ok(ra.error, false); return fails; }
+    Window a = move(ra.ok);
+    set_target_fps(&a, 0);
+    clear(0.0, 0.0, 0.0, 1.0);
+    swap(&a);
+    settle(&a);
+    u64 xa = handle(&a).v;
+    fails += ok("the handle is the X window", xa != 0 && is_kit_window(handle(&a)));
+
+    // --- resize from outside ------------------------------------------------------
+    XResizeWindow(g_drv, xa, 400, 300);
+    settle(&a);
+    fails += ok("an outside resize is reported", took_resize(&a));
+    fails += eq_i("and applied to the width", a.width, 400);
+    fails += eq_i("and to the height", a.height, 300);
+    fails += ok("and read only once", !took_resize(&a));
+    clear(0.0, 1.0, 0.0, 1.0);
+    Color corner = pixel(&a, 395, 295);
+    fails += ok("the new corner is drawn into", corner.g > 0.9);
+    // AND IT REACHES THE SCREEN: read back from the server, not from GL, so this checks
+    // the blit `swap` does from the window's framebuffer. Two swaps: the first resizes
+    // Mesa's window buffer, the second lands whole. The kit's requests travel on its
+    // own connection, so the read is retried until the server has taken them.
+    swap(&a);
+    clear(0.0, 1.0, 0.0, 1.0);
+    swap(&a);
+    u64 onScreen = 0;
+    for 0..50 : i {
+        settle(&a);
+        u8* img = XGetImage(g_drv, xa, 395, 295, 1, 1, 0xffffffff, 2);   // ZPixmap
+        if (img !=@ null) { onScreen = XGetPixel(img, 0, 0) & 0xffffff; }
+        if (onScreen == 0x00ff00) { break; }
+    }
+    fails += eq_u64("the swapped frame is on screen, new corner included", onScreen, 0x00ff00);
+
+    // --- min size: a window smaller than the new minimum grows to it ----------------
+    min_size(&a, 500, 320);
+    settle(&a);
+    fails += ok("min_size grows a smaller window", a.width >= 500 && a.height >= 320);
+
+    // --- focus, then keys -----------------------------------------------------------
+    fails += ok("take_focus (XSetInputFocus with no WM)", take_focus(&a));
+    fails += ok("focused", focused(&a));
+    drain_keys(&a);
+
+    // Every row of the table, through the real device path: the keysym's keycode on
+    // the server's keymap, pressed and released. Keys the server's keymap lacks are
+    // skipped, and counted, so a thin keymap cannot pass silently.
+    int sent = 0;
+    int missing = 0;
+    int[] keys = [KEY_SPACE, KEY_ENTER, KEY_TAB, KEY_BACKSPACE, KEY_ESCAPE, KEY_INSERT,
+                  KEY_DELETE, KEY_RIGHT, KEY_LEFT, KEY_DOWN, KEY_UP, KEY_PAGE_UP,
+                  KEY_PAGE_DOWN, KEY_HOME, KEY_END, KEY_APOSTROPHE, KEY_COMMA, KEY_MINUS,
+                  KEY_PERIOD, KEY_SLASH, KEY_SEMICOLON, KEY_EQUAL, KEY_LEFT_BRACKET,
+                  KEY_BACKSLASH, KEY_RIGHT_BRACKET, KEY_GRAVE, KEY_A, KEY_Z, 48, 57, KEY_F1,
+                  KEY_F12, KEY_LEFT_SHIFT, KEY_LEFT_CONTROL, KEY_LEFT_ALT, KEY_RIGHT_SHIFT,
+                  KEY_KP_ENTER, KEY_KP_ADD, KEY_KP_SUBTRACT, KEY_KP_MULTIPLY, KEY_KP_DIVIDE];
+    for keys : k {
+        int ks = key_to_xk(*k);
+        if (XKeysymToKeycode(g_drv, ks) == 0) { ++missing; continue; }
+        tap(&a, ks);
+        int got = next_key(&a);
+        fails += eq_i(`key {*k} (keysym 0x{to_hex(ks)}) arrives as itself`, got, *k);
+        drain_keys(&a);
+        ++sent;
+    }
+    fails += ok(`the keymap had the keys (sent {sent}, missing {missing})`, sent >= 35);
+
+    // Shift+1 is the KEY 1 and the CHARACTER '!'.
+    key(&a, 0xffe1, true);
+    tap(&a, 0x31);
+    key(&a, 0xffe1, false);
+    settle(&a);
+    int k1 = 0;
+    for 0..4 : i {
+        int k = next_key(&a);
+        if (k == 49) { k1 = k; }
+    }
+    fails += eq_i("shift+1 is the key 1", k1, 49);
+    fails += eq_i("and the character !", next_char(&a), 33);
+    drain_keys(&a);
+
+    // Ctrl+A: the key A, and Ctrl held in the live modifiers while it is down.
+    key(&a, 0xffe3, true);
+    settle(&a);
+    fails += ok("held_mods sees Ctrl", (held_mods() & KMOD_CTRL) != 0);
+    key(&a, 0xffe3, false);
+    settle(&a);
+    fails += ok("and not after it is released", (held_mods() & KMOD_CTRL) == 0);
+
+    // Text through the input method: a lowercase letter.
+    tap(&a, 0x61);
+    fails += eq_i("typing a gives the character a", next_char(&a), 0x61);
+    drain_keys(&a);
+
+    // --- auto-repeat: a held key is one press and stays held ------------------------
+    key(&a, 0x62, true);   // b
+    for 0..40 : i { poll(&a); sleep_ms(25); }   // 1 s: past the server's repeat delay
+    fails += ok("a held key reads as held throughout", key_down(&a, 66));
+    int presses = 0;
+    while (true) {
+        int k = next_key(&a);
+        if (k == 0) { break; }
+        if (k == 66) { ++presses; }
+    }
+    fails += eq_i("and queues exactly one press", presses, 1);
+    key(&a, 0x62, false);
+    settle(&a);
+    fails += ok("released", !key_down(&a, 66));
+    drain_keys(&a);
+
+    // --- the mouse ------------------------------------------------------------------
+    XTestFakeMotionEvent(g_drv, 0, 30, 40, 0);
+    XFlush(g_drv);
+    settle(&a);
+    fails += eq_i("mouse x", mouse_x(&a), 30);
+    fails += eq_i("mouse y", mouse_y(&a), 40);
+    fails += ok("the cursor is over this window", cursor_over(&a) && cursor_over_any(&a));
+    fails += eq_i("cursor_client_x", cursor_client_x(&a), 30);
+    // X buttons 1/3/2 are kit buttons 0/1/2.
+    int<3> xb = [1, 3, 2];
+    for 0..3 : kbz {
+        int kb = int(kbz);
+        button(&a, xb[kb], true);
+        fails += ok(`button {kb} down`, mouse_down(&a, kb) && took_press(&a, kb));
+        fails += ok(`button {kb} is not up now`, kb == 2 || !button_up_now(kb));
+        button(&a, xb[kb], false);
+        fails += ok(`button {kb} up`, !mouse_down(&a, kb) && took_release(&a, kb));
+        fails += ok(`button {kb} is up now`, kb == 2 || button_up_now(kb));
+    }
+    button(&a, 4, true); button(&a, 4, false);
+    fails += eq_f("wheel up is +1", take_wheel(&a), 1.0, 0.001);
+    button(&a, 5, true); button(&a, 5, false);
+    fails += eq_f("wheel down is -1", take_wheel(&a), -1.0, 0.001);
+    button(&a, 7, true); button(&a, 7, false);
+    fails += eq_f("button 7 is +1 sideways", take_wheel_x(&a), 1.0, 0.001);
+    fails += eq_f("the wheel is consumed", take_wheel(&a), 0.0, 0.001);
+
+    // --- focus loss releases what is held --------------------------------------------
+    key(&a, 0x63, true);   // c
+    button(&a, 1, true);
+    settle(&a);
+    fails += ok("held before focus leaves", key_down(&a, 67) && mouse_down(&a, 0));
+    took_press(&a, 0);
+    XSetInputFocus(g_drv, XDefaultRootWindow(g_drv), 1, 0);
+    settle(&a);
+    fails += ok("focus left", !focused(&a));
+    fails += ok("the held key is let go", !key_down(&a, 67));
+    fails += ok("the held button reads released", !mouse_down(&a, 0) && took_release(&a, 0));
+    key(&a, 0x63, false);
+    button(&a, 1, false);
+    took_release(&a, 0);
+    take_focus(&a);
+    drain_keys(&a);
+
+    // --- the clipboard ----------------------------------------------------------------
+    u64 req = XCreateSimpleWindow(g_drv, XDefaultRootWindow(g_drv), 0, 0, 1, 1, 0, 0, 0);
+    XSelectInput(g_drv, req, 4194304);   // PropertyChangeMask, for INCR
+    XSync(g_drv, 0);
+    fails += ok("a clipboard is available", clipboard_available(&a));
+    string got;
+    fails += ok("an empty clipboard reads as reached", clipboard_read(&a, &got));
+    fails += eq_s("and empty", got, "");
+    fails += ok("write", clipboard_write(&a, "héllo, wörld").tag == ClipWrite::ok);
+    fails += ok("read back in-process", clipboard_read(&a, &got));
+    fails += eq_s("same text", got, "héllo, wörld");
+    string foreign;
+    fails += ok("another client can read it", foreign_read(&a, req, &foreign));
+    fails += eq_s("as UTF-8", foreign, "héllo, wörld");
+    // Large: past the INCR threshold, so the transfer is chunked.
+    string big;
+    for 0..(5 * 1024 * 1024 / 16) : i { big += "0123456789abcde\n"; }
+    fails += ok("write 5 MB", clipboard_write(&a, big).tag == ClipWrite::ok);
+    string bigBack;
+    fails += ok("another client reads 5 MB (INCR)", foreign_read(&a, req, &bigBack));
+    fails += eq_z("all of it", len(bigBack), len(big));
+    fails += ok("intact", bigBack == big);
+    // An owner that never answers: unreachable, not empty.
+    XSetSelectionOwner(g_drv, XInternAtom(g_drv, "CLIPBOARD", 0), req, 0);
+    XSync(g_drv, 0);
+    settle(&a);
+    fails += ok("a silent owner reads as unreachable", !clipboard_read(&a, &got));
+
+    // --- the screen's scale: Xft.dpi, read live (plan 3.5, Q5) ------------------------
+    set_resources(&a, "");
+    fails += eq_f("no resources: scale 1", scale(&a), 1.0, 0.0001);
+    fails += eq_f("display_scale agrees", display_scale(), 1.0, 0.0001);
+    set_resources(&a, "Xft.dpi:\t192\nXft.antialias:\t1\n");
+    fails += eq_f("Xft.dpi 192 is scale 2, live", scale(&a), 2.0, 0.0001);
+    fails += eq_f("and display_scale follows", display_scale(), 2.0, 0.0001);
+    set_resources(&a, "*dpi:\t144\n");
+    fails += eq_f("a wildcard (*dpi 144) matches, as for other clients", scale(&a), 1.5, 0.0001);
+    set_resources(&a, "Xft.dpi:\t96.0\n");
+    fails += eq_f("a decimal value reads", scale(&a), 1.0, 0.0001);
+    set_resources(&a, "Xft.dpi:\t192\n");
+    set_resources(&a, "Xft.dpi:\t5000\n");
+    fails += eq_f("an absurd dpi is ignored, not obeyed", scale(&a), 1.0, 0.0001);
+    set_resources(&a, "Xft.dpi:\tlarge\n");
+    fails += eq_f("so is one that is not a number", scale(&a), 1.0, 0.0001);
+    set_resources(&a, "");
+    fails += eq_f("removing it returns to 1", scale(&a), 1.0, 0.0001);
+
+    // --- two windows ------------------------------------------------------------------
+    GlResult<Window> rb = open("x11 uitest B", 200, 150);
+    if (rb.tag == GlResult<Window>::error) { fails += ok(rb.error, false); return fails; }
+    Window b = move(rb.ok);
+    Placement pb;
+    pb.ok = true;
+    pb.x = 700;
+    pb.y = 0;
+    pb.w = 200;
+    pb.h = 150;
+    fails += ok("set_placement", set_placement(&b, pb));
+    clear(0.0, 0.0, 0.0, 1.0);
+    swap(&b);
+    settle(&b);
+    // A texture made while A is current, drawn into B: the share group.
+    make_current(&a);
+    u8<4> px = [255, 0, 255, 255];
+    Texture t = texture(begin(px), 1, 1, 4);
+    make_current(&b);
+    clear(0.0, 0.0, 0.0, 1.0);
+    draw(&b, &t, Rect(0, 0, 100, 100), Color(1.0, 1.0, 1.0, 1.0));
+    Color m = pixel(&b, 50, 50);
+    fails += ok("a texture from A draws in B", m.r > 0.9 && m.b > 0.9 && m.g < 0.1);
+    // Input routes to the window it happened in.
+    XTestFakeMotionEvent(g_drv, 0, 750, 50, 0);
+    XFlush(g_drv);
+    settle(&b);
+    button(&b, 1, true);
+    button(&b, 1, false);
+    fails += ok("a click on B reaches B", took_press(&b, 0));
+    fails += ok("and not A", !took_press(&a, 0));
+    fails += ok("window_at finds B", window_at(750, 50).v == handle(&b).v);
+
+    // --- the WM's close, from outside ---------------------------------------------------
+    u64<24> ev;
+    memset(begin(ev), 0, 192);
+    u8* raw = begin(ev);
+    XClientMessageEvent* cm = raw;
+    cm.type = 33;
+    cm.window = handle(&b).v;
+    cm.message_type = XInternAtom(g_drv, "WM_PROTOCOLS", 0);
+    cm.format = 32;
+    cm.data[0] = i64(XInternAtom(g_drv, "WM_DELETE_WINDOW", 0));
+    XSendEvent(g_drv, handle(&b).v, 0, 0, raw);
+    settle(&b);
+    fails += ok("WM_DELETE_WINDOW asks B to close", should_close(&b));
+    fails += ok("and not A", !should_close(&a));
+    b.close();
+
+    // --- an X error must not end the process (plan D6) -----------------------------------
+    // Another client destroys A's window; the kit's next requests on it are BadWindow.
+    XDestroyWindow(g_drv, xa);
+    XSync(g_drv, 0);
+    settle(&a);
+    min_size(&a, 600, 400);
+    settle(&a);
+    fails += ok("still running after BadWindow, and A reads as closed", should_close(&a));
+    a.close();
+
+    XCloseDisplay(g_drv);
+    expect_checks(80);
+    return fails;
+}
+
+#else
+function main() -> int { return 0; }
+#endif

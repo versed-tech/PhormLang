@@ -1,0 +1,184 @@
+// ui_gl's sizing from the screen's scale (plan 3.5, Q5), on Windows: the counterpart of
+// ui_gl_scale_x11_uitest.
+//
+// ONLY WHEN GL_KIT_TEST_DPI=1, in a machine kept for it (a test VM): the checks change
+// the primary display's scale the way the Settings app does, and on a person's desktop
+// that rescales every program. The original scale is put back at the end. Unset:
+// SKIPPED. It must run in the signed-in desktop session; a process started over SSH
+// lives in a session with no display and is told 96 dpi whatever the setting.
+//
+// THE SCALES ARE THE MONITOR'S, NOT ASSUMED: Windows offers only the steps a resolution
+// allows (a 1280x800 screen stops at 125%), so the test takes the lowest and highest
+// it is offered and derives every expected size from those two.
+//
+// What differs from X11 is the platform's own rule: a window whose monitor changes
+// scale is RESIZED to keep its size to the eye (WM_DPICHANGED's suggested rect), where
+// an X window keeps its pixel size.
+import std;
+import os;
+import ui_gl;
+import gl_kit;
+import testkit;
+
+#if (PLATFORM == "Windows")
+
+// HOW SETTINGS CHANGES THE SCALE: DisplayConfig{Get,Set}DeviceInfo with the
+// undocumented request types -3 (get) and -4 (set), each a step relative to the
+// monitor's recommended scale. Not SPI_SETLOGICALDPIOVERRIDE: that one moves what
+// GetDpiForMonitor answers, but live windows are not told.
+#from "user32" {
+    extern function GetDisplayConfigBufferSizes(u32 flags, u32* numPaths, u32* numModes) -> i32;
+    extern function QueryDisplayConfig(u32 flags, u32* numPaths, u8* paths, u32* numModes, u8* modes,
+                                       u8* topology) -> i32;
+    extern function DisplayConfigGetDeviceInfo(u8* packet) -> i32;
+    extern function DisplayConfigSetDeviceInfo(u8* packet) -> i32;
+}
+
+const u32 QDC_ONLY_ACTIVE_PATHS = 2;
+const int PATH_SIZE = 72;   // DISPLAYCONFIG_PATH_INFO
+const int MODE_SIZE = 64;   // DISPLAYCONFIG_MODE_INFO
+
+// The first active path's source: adapter LUID (8 bytes) and source id (4).
+u8[] g_src;
+
+function find_source() -> bool {
+    u32 np = 0;
+    u32 nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != 0 || np == 0) { return false; }
+    u8[] paths;
+    resize(paths, size_t(np) * PATH_SIZE);
+    u8[] modes;
+    resize(modes, size_t(nm) * MODE_SIZE);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, begin(paths), &nm, begin(modes), null) != 0) {
+        return false;
+    }
+    resize(g_src, 12);
+    for 0..12 : i { g_src[i] = paths[i]; }
+    return true;
+}
+
+// The packet: header {i32 type, u32 size, LUID adapter, u32 id}, then the payload.
+function packet(int type, int payload) -> u8[] {
+    u8[] p;
+    resize(p, size_t(20 + payload));
+    i32* t = begin(p);
+    *t = type;
+    u32* sz = begin(p) +@ 4;
+    *sz = u32(20 + payload);
+    for 0..12 : i { p[8 + i] = g_src[i]; }
+    return p;
+}
+
+// The steps offered, as {lowest, current, highest}, relative to the recommended one.
+function get_steps(int* lo, int* cur, int* hi) -> bool {
+    u8[] p = packet(-3, 12);
+    if (DisplayConfigGetDeviceInfo(begin(p)) != 0) { return false; }
+    i32* v = begin(p) +@ 20;
+    *lo = v[0];
+    *cur = v[1];
+    *hi = v[2];
+    return true;
+}
+
+// Set a step and wait for the primary monitor to report a new scale; answers it.
+function set_step(int step, double from) -> double {
+    u8[] p = packet(-4, 4);
+    i32* v = begin(p) +@ 20;
+    *v = step;
+    DisplayConfigSetDeviceInfo(begin(p));
+    for 0..100 : i {
+        if (display_scale() != from) { break; }
+        sleep_ms(20);
+    }
+    return display_scale();
+}
+
+// Pump until ui_gl reports the resize the scale change causes, or give up.
+function wait_resized(GlWindow* w) -> bool {
+    for 0..300 : i {
+        gl_poll(w);
+        if (gl_resized(w)) { return true; }
+        sleep_ms(10);
+    }
+    return false;
+}
+
+function px(int v, double s) -> int { return int(double(v) * s + 0.5); }
+
+function main() -> int {
+    char* gate = getenv("GL_KIT_TEST_DPI");
+    if (gate ==@ null || string(gate) != "1") {
+        print("ui_gl_scale_win: skipped, GL_KIT_TEST_DPI is not 1 (it changes the display's scale; a test VM only)");
+        return 0;
+    }
+    int fails = 0;
+    int lo = 0;
+    int cur = 0;
+    int hi = 0;
+    if (!find_source() || !get_steps(&lo, &cur, &hi)) {
+        fails += ok("the display's scale steps can be read", false);
+        return fails;
+    }
+    fails += ok("the display offers more than one scale", hi > lo);
+    if (hi <= lo) { return fails; }
+
+    // THE TWO SCALES, measured: the lowest step, then the highest.
+    double sLo = set_step(lo, 0.0);
+    double sHi = set_step(hi, sLo);
+    print(`ui_gl_scale_win: steps {lo}..{hi} (was {cur}), scales {sLo} and {sHi}`);
+    fails += ok("the highest step is a larger scale", sHi > sLo);
+
+    // OPENED ON THE SCALED SCREEN: the window and font at the configured size times it.
+    GlWindow g = GlWindow();
+    if (!gl_enter_px(&g, "ui_gl scale", 400, 300, 200, 150, 14, 0, true)) {
+        fails += ok("gl_enter_px opened a window", false);
+        set_step(cur, sHi);
+        return fails;
+    }
+    // Shown, as an app's first present shows it: Windows rescales only visible windows.
+    // Showing sends a WM_SIZE, which ui_gl reports once like any resize; drained here so
+    // the checks below see only what the scale change causes.
+    g.glw.swap();
+    gl_poll(&g);
+    gl_resized(&g);
+    fails += eq_i("the window opens at the scaled width", g.glw.width, px(400, sHi));
+    fails += eq_i("and height", g.glw.height, px(300, sHi));
+    fails += eq_i("the font is rasterized at the scaled size", gl_font_size(&g), px(14, sHi));
+    fails += ok("the window's own scale is the screen's", g.glw.scale() == sHi);
+    i32 cellHi = gl_cell_h(&g);
+    gl_poll(&g);
+    fails += ok("nothing to report before the scale moves", !gl_resized(&g));
+
+    // LIVE, DOWN: Windows resizes the window to keep it the same size to the eye, and
+    // the font follows.
+    fails += ok("the scale moved down", set_step(lo, sHi) == sLo);
+    fails += ok("a scale change is reported as a resize", wait_resized(&g));
+    fails += ok("the window's own scale followed", g.glw.scale() == sLo);
+    fails += eq_i("the font is back at the configured size", gl_font_size(&g), px(14, sLo));
+    fails += ok("and the cell shrank with it", gl_cell_h(&g) < cellHi);
+    print(`ui_gl_scale_win: window after the change: {g.glw.width}x{g.glw.height} (from {px(400, sHi)}x{px(300, sHi)})`);
+    int want = px(400, sLo);
+    fails += ok("the window shrank as Windows suggests (within the frame's rounding)",
+                g.glw.width >= want - 4 && g.glw.width <= want + 4);
+    gl_poll(&g);
+    fails += ok("and the change is reported once", !gl_resized(&g));
+
+    // A ZOOM SURVIVES A SCALE CHANGE in proportion.
+    fails += ok("zoom to 20px", gl_set_font_size(&g, 20));
+    fails += ok("the scale moved up", set_step(hi, sLo) == sHi);
+    fails += ok("the change back is reported", wait_resized(&g));
+    fails += eq_i("the zoom is kept in proportion", gl_font_size(&g), px(20, sHi / sLo));
+
+    set_step(cur, sHi);
+    gl_faces_shutdown();
+    gl_leave(&g);
+    expect_checks(18);
+    return fails;
+}
+
+#else
+function main() -> int {
+    print("ui_gl_scale_win: skipped, not Windows");
+    return 0;
+}
+#endif

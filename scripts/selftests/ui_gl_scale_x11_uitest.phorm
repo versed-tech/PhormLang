@@ -1,0 +1,114 @@
+// ui_gl's sizing from the screen's scale (plan 3.5, Q5), on a real X server.
+//
+// ONLY ON A PRIVATE X SERVER named by GL_KIT_TEST_DISPLAY, as gl_kit_x11_uitest: the
+// checks rewrite the root's RESOURCE_MANAGER, which is what `xrdb` does, and on a
+// person's desktop that would change every X program's settings. Unset: SKIPPED.
+//
+// What is checked is what a person would see: a window and font opened at twice the
+// configured size on a 2x screen, and a running window's font following an xrdb
+// change, reported through `gl_resized` so the app re-reads its metrics.
+// selftest-exclusive: the X server is shared state. The checks count the root's windows
+// and rewrite its RESOURCE_MANAGER, and the other X11 test does both too, so run in
+// parallel each sees the other's windows and dpi.
+
+import std;
+import os;
+import ui_gl;
+import gl_kit;
+import testkit;
+
+#if (PLATFORM != "Windows")
+
+#from "libX11.so.6" {
+    extern function XOpenDisplay(char* name) -> u8*;
+    extern function XCloseDisplay(u8* dpy) -> i32;
+    extern function XDefaultRootWindow(u8* dpy) -> u64;
+    extern function XInternAtom(u8* dpy, char* name, i32 onlyIfExists) -> u64;
+    extern function XChangeProperty(u8* dpy, u64 w, u64 prop, u64 type, i32 format, i32 mode,
+                                    u8* data, i32 nelements) -> i32;
+    extern function XDeleteProperty(u8* dpy, u64 w, u64 prop) -> i32;
+    extern function XSync(u8* dpy, i32 discard) -> i32;
+}
+
+u8* g_drv = null;
+
+// Replace the root's RESOURCE_MANAGER with `db` (delete it when empty), as xrdb does.
+function set_resources(string db) -> void {
+    u64 rm = XInternAtom(g_drv, "RESOURCE_MANAGER", 0);
+    if (len(db) == 0) {
+        XDeleteProperty(g_drv, XDefaultRootWindow(g_drv), rm);
+    } else {
+        XChangeProperty(g_drv, XDefaultRootWindow(g_drv), rm, 31, 8, 0, data(db), i32(len(db)));
+    }
+    XSync(g_drv, 0);
+}
+
+// Pump the window until the kit has seen the change: the property event travels from
+// the driving connection to the kit's, so it takes a round or two.
+function pump(GlWindow* w) -> void {
+    for 0..6 : i {
+        gl_poll(w);
+        sleep_ms(5);
+    }
+}
+
+function main() -> int {
+    char* target = getenv("GL_KIT_TEST_DISPLAY");
+    if (target ==@ null) {
+        print("ui_gl_scale_x11: skipped, GL_KIT_TEST_DISPLAY is not set (a private X server; never the desktop)");
+        return 0;
+    }
+    setenv("DISPLAY", target);
+    g_drv =@ XOpenDisplay(target);
+    if (g_drv ==@ null) {
+        print(`ui_gl_scale_x11: skipped, cannot open {target}`);
+        return 0;
+    }
+    int fails = 0;
+
+    // A 2x SCREEN BEFORE THE WINDOW EXISTS: it must open at twice the configured size.
+    set_resources("Xft.dpi:\t192\n");
+    GlWindow g = GlWindow();
+    if (!gl_enter_px(&g, "ui_gl scale", 400, 300, 200, 150, 14, 0, true)) {
+        fails += ok("gl_enter_px opened a window", false);
+        set_resources("");
+        return fails;
+    }
+    fails += eq_i("the window opens at twice the configured width", g.glw.width, 800);
+    fails += eq_i("and height", g.glw.height, 600);
+    fails += eq_i("the font is rasterized at twice the configured size", gl_font_size(&g), 28);
+    i32 cell2 = gl_cell_h(&g);
+
+    // (The minimum is scaled by the same line as the size; with no WM on the test server
+    // nothing enforces size hints, so it is not observable here.)
+    fails += ok("nothing to report before the scale moves", !gl_resized(&g));
+
+    // LIVE: xrdb back to 96 dpi. The font follows; the window keeps the size it has.
+    set_resources("Xft.dpi:\t96\n");
+    pump(&g);
+    fails += ok("a scale change is reported as a resize", gl_resized(&g));
+    fails += eq_i("the font is back at the configured size", gl_font_size(&g), 14);
+    fails += ok("and the cell shrank with it", gl_cell_h(&g) < cell2);
+    fails += eq_i("the window was not resized under the user", g.glw.width, 800);
+    fails += ok("and the change is reported once", !gl_resized(&g));
+
+    // A ZOOM SURVIVES A SCALE CHANGE in proportion: 20px at 1x is 40px at 2x.
+    fails += ok("zoom to 20px", gl_set_font_size(&g, 20));
+    set_resources("Xft.dpi:\t192\n");
+    pump(&g);
+    fails += ok("the change back is reported", gl_resized(&g));
+    fails += eq_i("the zoom is kept in proportion", gl_font_size(&g), 40);
+
+    set_resources("");
+    pump(&g);
+    gl_resized(&g);
+    gl_faces_shutdown();
+    gl_leave(&g);
+    XCloseDisplay(g_drv);
+    expect_checks(12);
+    return fails;
+}
+
+#else
+function main() -> int { return 0; }
+#endif

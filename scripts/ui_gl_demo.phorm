@@ -283,11 +283,14 @@ function ensure_app_faces() -> void {
     }
 }
 
+// Sizes from the WINDOW'S font size, which is in pixels (the configured size times the
+// screen's scale), not from `_cfg.font.size`: a face added at the configured size would
+// come out half-size on a 2x screen.
 function add_app_faces(AppWindow* aw) -> i32 {
     string bigRegular;
     string bigBold;
     app_font_paths(&_cfg, &bigRegular, &bigBold);
-    i32 big = gl_add_face(&aw.gw, bigRegular, bigBold, _cfg.font.size * 7 / 5);
+    i32 big = gl_add_face(&aw.gw, bigRegular, bigBold, gl_font_size(&aw.gw) * 7 / 5);
 
     // A SANS face, for the proportional run.
     //
@@ -302,7 +305,7 @@ function add_app_faces(AppWindow* aw) -> i32 {
     string sansRegular;
     string sansBold;
     app_sans_paths(&_cfg, &sansRegular, &sansBold);
-    i32 sans = gl_add_face(&aw.gw, sansRegular, sansBold, _cfg.font.size);
+    i32 sans = gl_add_face(&aw.gw, sansRegular, sansBold, gl_font_size(&aw.gw));
 
     // THE IDS MUST AGREE ACROSS WINDOWS, so a later window checks rather than
     // assumes. Identical construction should make this unreachable; it is written
@@ -322,7 +325,7 @@ function add_app_faces(AppWindow* aw) -> i32 {
     resize(&_typeFaceIds, len(_typeRegular));
     for 0..len(_typeRegular) : i {
         _typeFaceIds[i] = gl_add_face(&aw.gw, _typeRegular[i], _typeBold[i],
-                                      _cfg.font.size);
+                                      gl_font_size(&aw.gw));
     }
     return big;
 }

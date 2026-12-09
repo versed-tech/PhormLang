@@ -220,5 +220,8 @@ export function load_bindings(BindGetProc get_proc) -> bool {
     _addr =@ get_proc("glDeleteRenderbuffers");
     if (_addr ==@ null) { ok = false; }
     glDeleteRenderbuffers = PFNGLDELETERENDERBUFFERSPROC(_addr);
+    _addr =@ get_proc("glBlitFramebuffer");
+    if (_addr ==@ null) { ok = false; }
+    glBlitFramebuffer = PFNGLBLITFRAMEBUFFERPROC(_addr);
     return ok;
 }

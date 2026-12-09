@@ -154,16 +154,6 @@ struct UiWin32Rect {
     // the system menu swallows -- see gl_system_menu.
     extern function keybd_event(u8 bVk, u8 bScan, u32 dwFlags, u64 dwExtraInfo) -> void;
 }
-#else
-// XKB carries the lock state for every indicator in one mask, so this is a
-// single call plus a display connection -- no event loop, no key tracking.
-// libX11 rather than a Wayland protocol on purpose: the GL surface reaches a
-// Wayland session through XWayland, so this asks the same server the window is
-// already drawing through rather than opening a second, unrelated connection.
-#from "libX11.so.6" {
-    extern function XOpenDisplay(char* name) -> u8*;
-    extern function XkbGetIndicatorState(u8* dpy, u32 deviceSpec, u32* state) -> int;
-}
 #endif
 
 // PREFIXED FOR THIS MODULE. gl_kit declares the same SDK names for its VK-to-kit
@@ -173,39 +163,17 @@ struct UiWin32Rect {
 // arguments.
 const int _UI_VK_NUMLOCK = 0x90;
 
-#if (PLATFORM != "Windows")
-// XkbUseCoreKbd: "whichever keyboard the core protocol is using", which is the
-// one whose NumLock the user just pressed.
-const u32 _XKB_USE_CORE_KBD = 0x0100;
-// Indicator 1 in the standard XKB order (0 = Caps, 1 = Num, 2 = Scroll).
-const u32 _XKB_NUMLOCK_MASK = 0x02;
-
-// The display connection is opened ONCE and kept: XOpenDisplay is a round trip
-// and gl_numlock is called every frame. Null means no X server reachable (a
-// pure-Wayland session with no XWayland), which is a real configuration rather
-// than an error -- gl_numlock says so by falling back below.
-u8* _x_display = null;
-bool _x_display_tried = false;
-#endif
-
 export function gl_numlock() -> bool {
 #if (PLATFORM == "Windows")
     // The LOW bit is the toggle state; the high bit is "currently held down",
     // which is a different question and the wrong one here.
     return (int(GetKeyState(_UI_VK_NUMLOCK)) & 1) != 0;
 #else
-    if (!_x_display_tried) {
-        _x_display_tried = true;
-        _x_display =@ XOpenDisplay(null);   // null = use $DISPLAY
-    }
-    // No X server: assume NumLock on, which leaves the keypad meaning digits. Stated rather than silently assumed.
-    if (_x_display ==@ null) { return true; }
-
-    u32 state = 0;
-    if (XkbGetIndicatorState(_x_display, _XKB_USE_CORE_KBD, &state) != 0) {
-        return true;   // query failed; same fallback
-    }
-    return (state & _XKB_NUMLOCK_MASK) != 0;
+    // Asked on the kit's own X connection, the one the window draws through, rather
+    // than a second one of ui_gl's. -1 is "no display to ask" (headless, or the
+    // query failed): assume NumLock on, which leaves the keypad meaning digits.
+    // Stated rather than silently assumed.
+    return num_lock() != 0;
 #endif
 }
 
@@ -444,7 +412,13 @@ export struct GlSurface {
     // COLOR_DEFAULT here means "no theme handed over yet"; see _resolve.
     u32 groundFg;
     u32 groundBg;
+    // IN PIXELS, the size the face is rasterized at: the configured size times the
+    // screen's scale (gl_kit `scale`, plan Q5). `unscaledFont` is that configured size,
+    // kept so a scale change mid-run re-applies it rather than compounding; `scale` is
+    // the scale `fontSize` was last computed with (0 until the window opens).
     int fontSize;
+    double unscaledFont;
+    double scale;
     bool open;
 
     // Bold is a SEPARATE face rather than an attribute: real weight means
@@ -1258,10 +1232,39 @@ export function gl_renderer(GlWindow* w) -> string {
 // Change size at RUNTIME. The face is re-rasterized at the new size and the
 // cell metrics change with it, so the caller must re-read them (and gl_size())
 // and hand them to its `UiCore` -- the same thing a window resize already requires.
+//
+// IN PIXELS, like `gl_font_size`, so a zoom step (`gl_font_size(w) + 2`) is a step on
+// screen. The configured size behind it is recorded too, so a later scale change keeps
+// the zoom in proportion.
 export function gl_set_font_size(GlWindow* w, int fontSize) -> bool {
     if (fontSize < 6 || fontSize > 200) { return false; }
     w.surface.fontSize = fontSize;
+    double s = w.surface.scale > 0.0 ? w.surface.scale : 1.0;
+    w.surface.unscaledFont = double(fontSize) / s;
     if (!w.surface.open) { return true; }
+    _load_faces(w);
+    _measure_cell(w);
+    return true;
+}
+
+// A configured length in pixels at scale `s`, rounded to the nearest.
+function _scaled(int v, double s) -> int {
+    return int(double(v) * s + 0.5);
+}
+
+// THE SCREEN'S SCALE MOVED (xrdb changed Xft.dpi while running): re-rasterize the face
+// at the configured size times the new scale. True when it did, so `gl_resized` can
+// tell the caller to re-read the metrics, exactly as after a resize. The window keeps
+// its size: the user may have sized it by hand, and the WM owns it once it is shown.
+function _rescale(GlWindow* w) -> bool {
+    if (!w.surface.open) { return false; }
+    double s = w.glw.scale();
+    if (s == w.surface.scale) { return false; }
+    int px = int(w.surface.unscaledFont * s + 0.5);
+    if (px < 6) { px = 6; }
+    if (px > 200) { px = 200; }
+    w.surface.scale = s;
+    w.surface.fontSize = px;
     _load_faces(w);
     _measure_cell(w);
     return true;
@@ -1276,12 +1279,26 @@ export function gl_set_font_size(GlWindow* w, int fontSize) -> bool {
 // `minW`/`minH` are enforced by the window manager, not merely advisory: a pane
 // whose content box shrinks below one row draws NOTHING and does so silently,
 // so a floor is cheaper than the bug report.
+//
+// THE SIZES ARE CONFIGURED ONES, scaled here by the screen's scale (gl_kit
+// `display_scale`, plan Q5): on a 2x screen an 1100-wide window with an 18px font
+// opens 2200 wide with a 36px font, the same size to the eye as on a 1x screen.
+// Everything after this is real pixels. 1.0 headless and on Windows for now.
 export function gl_enter_px(GlWindow* w, string title, int width, int height,
                             int minW, int minH, int fontSize,
                             int targetFps, bool resizable) -> bool {
     // NO SECOND-WINDOW GUARD: gl_kit's window-procedure state is per-HWND, so
     // every window here owns its own queues, close flag and minimum, and `w` is
     // the only thing that decides which.
+    double s = display_scale();
+    w.surface.scale = s;
+    w.surface.unscaledFont = fontSize;
+    width = _scaled(width, s);
+    height = _scaled(height, s);
+    minW = _scaled(minW, s);
+    minH = _scaled(minH, s);
+    fontSize = _scaled(fontSize, s);
+    if (fontSize > 200) { fontSize = 200; }
     w.surface.fontSize = fontSize;
     w.surface.spacing = 0.0;
     w.surface.repeatDelay = 0.35;
@@ -1484,7 +1501,15 @@ export function gl_set_window_placement(GlWindow* w, GlPlacement p) -> bool {
 // refuses this from a process with no recent user input, which is exactly the case
 // for anything launched from a script. See gl_kit's `take_focus`.
 export function gl_take_focus(GlWindow* w) -> bool { return w.glw.take_focus(); }
-export function gl_resized(GlWindow* w) -> bool { return w.glw.took_resize(); }
+// True after a resize, AND after the screen's scale changed (the face is re-rasterized
+// first): both move what a caller derives from the window's metrics, and both are
+// answered the same way, so one signal serves both. Both halves always run, so a frame
+// with a resize and a rescale consumes both.
+export function gl_resized(GlWindow* w) -> bool {
+    bool resized = w.glw.took_resize();
+    bool rescaled = _rescale(w);
+    return resized || rescaled;
+}
 // Point the GL calls at this window. Needed only once there is more than one: each
 // window has its own context, so whichever was drawn last is the current one, and
 // painting the next without this draws into the previous window's framebuffer.
@@ -1531,10 +1556,9 @@ export function gl_drag_button_released(int button) -> bool {
     // last call", which is a different question and consumed by asking it.
     return (int(GetAsyncKeyState(vk)) & 0x8000) == 0;
 #else
-    // No X11 pointer query is wired here yet, so this cannot be answered on
-    // Linux. Said rather than guessed: the cross-window drag gesture is
-    // Windows-only.
-    return false;
+    // The kit's live pointer query (XQueryPointer); `false` headless, where there
+    // is no pointer to ask.
+    return button_up_now(button);
 #endif
 }
 
@@ -1695,11 +1719,10 @@ function _unstick_alt(GlWindow* w) -> void {
 function _unstick_alt(GlWindow* w) -> void { }
 #endif
 
-// NO `#else` BRANCH: off Windows this answers MOD_NONE, which is honest rather
-// than guessed. There is no X11 backend behind the kit yet -- gl_kit's non-Windows
-// `open` fails by design -- so a window that cannot exist has no modifier state
-// to read. An X11 backend would answer it with the equivalent of the Windows
-// path, a live XQueryPointer mask read, rather than a cached array.
+// Off Windows the kit answers it: a live XQueryPointer mask read on its own X
+// connection, the equivalent of the Windows path rather than a cached array. The
+// kit's KMOD_* bits are ui's MOD_* bits. Headless it is MOD_NONE: no window, no
+// modifiers.
 export function gl_mods() -> u8 {
     u8 m = MOD_NONE;
 #if (PLATFORM == "Windows")
@@ -1707,6 +1730,8 @@ export function gl_mods() -> u8 {
     if (_held(_UI_VK_MENU))                       { m = m | MOD_ALT; }
     if (_held(_UI_VK_SHIFT))                      { m = m | MOD_SHIFT; }
     if (_held(_UI_VK_LWIN) || _held(_UI_VK_RWIN))    { m = m | MOD_SUPER; }
+#else
+    m = u8(held_mods());
 #endif
     return m;
 }
@@ -1781,10 +1806,23 @@ export function gl_poll(GlWindow* w) -> KeyEvent[] {
         k = w.glw.next_key();
     }
 
+    // EVERY CHARACTER, not only ASCII: `next_char` hands out UTF-16 units on both
+    // platforms, so a character above U+FFFF arrives as a surrogate pair and is joined
+    // here into the one codepoint `KeyEvent.ch` carries. The C0 and C1 control ranges
+    // stay out (Enter, Tab, Backspace and Ctrl chords travel the key path), as does a
+    // surrogate with no partner, which names no character.
     int c = w.glw.next_char();
     while (c != 0) {
-        if (gl_text_allowed(mods) && c >= 32 && c < 127) {
-            out.push(KeyEvent(KeyCode::Char(), u8(c), mods & MOD_SHIFT));
+        int cp = c;
+        if (c >= 0xd800 && c < 0xdc00) {
+            int lo = w.glw.next_char();
+            cp = (lo >= 0xdc00 && lo < 0xe000) ? 0x10000 + ((c - 0xd800) << 10) + (lo - 0xdc00) : 0;
+        } else if (c >= 0xdc00 && c < 0xe000) {
+            cp = 0;
+        }
+        bool control = cp < 32 || (cp >= 127 && cp < 160);
+        if (gl_text_allowed(mods) && !control) {
+            out.push(KeyEvent(KeyCode::Char(), u32(cp), mods & MOD_SHIFT));
         }
         c = w.glw.next_char();
     }
