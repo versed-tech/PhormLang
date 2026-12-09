@@ -1,9 +1,10 @@
 // phorm_build -- where a PhormLang worktree's compiler is, on each platform: for the tools and
 // bench drivers that run a tree's phorm or conphorm, or find the tree of the one running them.
 //
-// Windows: <tree>/x64/Release/. Elsewhere the CMake build lives outside the tree, in
-// ~/phorm-build-<the worktree's directory name>, one build per worktree, or failing that in the
-// tree's `build/`. tools/phorm_exe.sh is the
+// Windows: <tree>/x64/Release/ (MSBuild), or failing that the tree's `build/` (CMake, gcc or
+// clang). Elsewhere the CMake build lives outside the tree, in ~/phorm-build-<the worktree's
+// directory name>, one build per worktree, or failing that in the tree's `build/`.
+// tools/phorm_exe.sh is the
 // same rule for the shell tools, which also take PHORM_BUILD_DIR; a Phorm program cannot, as
 // phorm refuses to run with a PHORM_ variable it does not know in its environment.
 import string;
@@ -51,11 +52,13 @@ export function linux_build_dir(const string root) -> string {
 }
 
 // Program `name` (phorm, conphorm) of PhormLang worktree `root`, '/'-separated as fs's paths
-// are. Windows: the tree's Release build. Elsewhere: in its Linux build (linux_build_dir) when it
-// has one, else in the tree's own `build/`, where the README's `cmake -B build` puts it.
+// are. Windows: the tree's MSBuild Release build when it has one, else its CMake build in
+// `build/` (the README's gcc or clang build). Elsewhere: in its Linux build (linux_build_dir) when
+// it has one, else in the tree's own `build/`, where the README's `cmake -B build` puts it.
 export function tree_program(const string root, const string name) -> string {
     #if (PLATFORM == "Windows")
-        return root + "/x64/Release/" + name + ".exe";
+        const string msbuild = root + "/x64/Release/" + name + ".exe";
+        return is_file(msbuild) ? msbuild : root + "/build/" + name + ".exe";
     #else
         const string outside = linux_build_dir(root) + "/" + name;
         return is_file(outside) ? outside : root + "/build/" + name;
@@ -69,22 +72,24 @@ export function tree_program(const string root, const string name) -> string {
 // binary rather than a path-format problem.
 export function phorm_exe_of(const string root) -> string { return _win(tree_program(root, "phorm")); }
 
-// The PhormLang worktree the running compiler was built from, "" when it cannot be told.
-// Windows: the tree holding it (<root>/x64/<config>/phorm.exe). Elsewhere its build's
-// CMakeCache.txt names the source tree.
+// The PhormLang worktree the running compiler was built from, "" when it cannot be told. A CMake
+// build (Linux, or gcc or clang on Windows): its CMakeCache.txt, beside it, names the source
+// tree. An MSBuild build on Windows: the tree holding it (<root>/x64/<config>/phorm.exe).
 export function compiler_tree() -> string {
     const string exe = executable_path();
     if (empty(exe)) { return ""; }
-    #if (PLATFORM == "Windows")
-        return parent(parent(parent(exe)));
-    #else
-        const FsResult<string> cache = read_text(join(parent(exe), "CMakeCache.txt"));
-        if (cache.tag != FsResult<string>::ok) { return ""; }
-        const string key = "CMAKE_HOME_DIRECTORY:INTERNAL=";
-        const size_t at = find(cache.ok, key);
-        if (at == NPOS) { return ""; }
-        size_t end = at + len(key);
-        while (end < len(cache.ok) && data(cache.ok)[end] != '\n' && data(cache.ok)[end] != '\r') { ++end; }
-        return substr(cache.ok, at + len(key), end - at - len(key));
-    #endif
+    const FsResult<string> cache = read_text(join(parent(exe), "CMakeCache.txt"));
+    if (cache.tag != FsResult<string>::ok) {
+        #if (PLATFORM == "Windows")
+            return parent(parent(parent(exe)));
+        #else
+            return "";
+        #endif
+    }
+    const string key = "CMAKE_HOME_DIRECTORY:INTERNAL=";
+    const size_t at = find(cache.ok, key);
+    if (at == NPOS) { return ""; }
+    size_t end = at + len(key);
+    while (end < len(cache.ok) && data(cache.ok)[end] != '\n' && data(cache.ok)[end] != '\r') { ++end; }
+    return substr(cache.ok, at + len(key), end - at - len(key));
 }

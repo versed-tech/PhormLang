@@ -5,7 +5,8 @@
 #     . "$(dirname "${BASH_SOURCE[0]}")/phorm_exe.sh"
 #     PHORM=$(phorm_exe_of "$ROOT")
 #
-# Windows (Git Bash): the tree's x64/Release/phorm.exe. Elsewhere its Linux build, kept outside
+# Windows (Git Bash): the tree's x64/Release/phorm.exe (MSBuild), else its build/phorm.exe (CMake,
+# gcc or clang). Elsewhere its Linux build, kept outside
 # the tree: PHORM_BUILD_DIR when set, else ~/phorm-build-<the worktree's directory name> when it
 # holds phorm, else the tree's own build/ (the README's `cmake -B build`).
 #
@@ -15,7 +16,8 @@ _phorm_build_dir=${PHORM_BUILD_DIR:-}
 unset PHORM_BUILD_DIR
 phorm_exe_of() {
     case "$(uname -s)" in
-        MINGW*|MSYS*|CYGWIN*) echo "$1/x64/Release/phorm.exe" ;;
+        MINGW*|MSYS*|CYGWIN*) if [ -f "$1/x64/Release/phorm.exe" ]; then echo "$1/x64/Release/phorm.exe"
+                              else echo "$1/build/phorm.exe"; fi ;;
         *) local tree out
            tree=$(cd "$1" && pwd -P)
            out="${_phorm_build_dir:-$HOME/phorm-build-$(basename "$tree")}/phorm"
